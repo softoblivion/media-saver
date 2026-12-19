@@ -146,12 +146,12 @@ class RecordingEngine:
         self._rec("apply_update")
         return self.apply_result
 
-    def logout(self):
-        self._rec("logout")
+    def logout(self, platform=None):
+        self._rec("logout", platform)
         return {"logged_in": False}
 
-    def import_cookies_file(self, path):
-        self._rec("import_cookies_file", path)
+    def import_cookies_file(self, path, platform=None):
+        self._rec("import_cookies_file", path, platform)
         return {"logged_in": True}
 
     def shutdown(self):
@@ -327,16 +327,27 @@ class DelegationTests(unittest.TestCase):
         with self.assertRaises(BridgeError):
             bridge.login()
         opened = []
-        bridge._set_login_opener(lambda: opened.append(1))
+        bridge._set_login_opener(lambda platform: opened.append(platform))
         self.assertIsNone(bridge.login())
-        self.assertEqual(opened, [1])
+        self.assertIsNone(bridge.login(None))
+        self.assertIsNone(bridge.login("youtube"))
+        self.assertIsNone(bridge.login("twitter"))
+        self.assertEqual(opened, ["instagram", "instagram", "youtube", "twitter"])
+        with self.assertRaises(BridgeError):
+            bridge.login("vimeo")
+        self.assertEqual(len(opened), 4)
 
     def test_logout_runs_hook(self):
-        bridge, *_ = make_bridge()
+        bridge, engine, *_ = make_bridge()
         hook = mock.Mock()
         bridge._set_logout_hook(hook)
         bridge.logout()
         hook.assert_called_once_with()
+        bridge.logout("tiktok")
+        self.assertEqual([c for c in engine.calls if c[0] == "logout"], [("logout", None), ("logout", "tiktok")])
+        self.assertEqual(hook.call_count, 2)
+        with self.assertRaises(BridgeError):
+            bridge.logout("vimeo")
 
     def test_clipboard_and_url_go_through_winutil(self):
         bridge, *_ = make_bridge()
@@ -472,7 +483,11 @@ class FileActionTests(unittest.TestCase):
         self.assertIsNone(bridge.import_cookies_file())
         window.dialog_result = ["C:\\cookies.txt"]
         self.assertEqual(bridge.import_cookies_file(), {"logged_in": True})
-        self.assertIn(("import_cookies_file", "C:\\cookies.txt"), engine.calls)
+        self.assertIn(("import_cookies_file", "C:\\cookies.txt", None), engine.calls)
+        self.assertEqual(bridge.import_cookies_file("youtube"), {"logged_in": True})
+        self.assertIn(("import_cookies_file", "C:\\cookies.txt", "youtube"), engine.calls)
+        with self.assertRaises(BridgeError):
+            bridge.import_cookies_file("vimeo")
         self.assertEqual(window.calls[-1][1], 10)
 
 

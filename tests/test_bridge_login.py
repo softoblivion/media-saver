@@ -5,7 +5,7 @@ import unittest
 from http.cookies import SimpleCookie
 from unittest import mock
 
-from app.login import LoginController, cookies_to_dicts, has_session
+from app.login import SIGN_IN, LoginController, cookies_to_dicts, has_session
 
 
 def morsel_cookie(name, value, domain=".instagram.com", path="/", expires="Mon, 01 Jan 0001 00:00:00 GMT",
@@ -42,6 +42,33 @@ class ConversionTests(unittest.TestCase):
                morsel_cookie("c", "3", domain="notinstagram.com")]
         self.assertEqual([c["name"] for c in cookies_to_dicts(jar)], ["b"])
 
+    def test_each_platform_keeps_its_own_cookies(self):
+        jar = [morsel_cookie("SAPISID", "a/b", domain=".youtube.com"), morsel_cookie("SID", "g", domain=".google.com"),
+               morsel_cookie("sessionid", "i"), morsel_cookie("auth_token", "x", domain=".x.com"),
+               morsel_cookie("sessionid", "t", domain=".tiktok.com")]
+        self.assertEqual([c["name"] for c in cookies_to_dicts(jar, "youtube")], ["SAPISID"])
+        self.assertEqual([c["domain"] for c in cookies_to_dicts(jar, "tiktok")], [".tiktok.com"])
+        self.assertEqual([c["name"] for c in cookies_to_dicts(jar, "twitter")], ["auth_token"])
+        self.assertEqual([c["domain"] for c in cookies_to_dicts(jar)], [".instagram.com"])
+
+    def test_session_of_each_platform(self):
+        yt = cookies_to_dicts([morsel_cookie("__Secure-3PAPISID", "a", domain=".youtube.com")], "youtube")
+        self.assertTrue(has_session(yt, "youtube"))
+        visitor = cookies_to_dicts([morsel_cookie("VISITOR_INFO1_LIVE", "v", domain=".youtube.com")], "youtube")
+        self.assertFalse(has_session(visitor, "youtube"))
+        self.assertTrue(has_session(cookies_to_dicts([morsel_cookie("auth_token", "x", domain=".x.com")], "twitter"),
+                                    "twitter"))
+        self.assertFalse(has_session(cookies_to_dicts([morsel_cookie("sessionid", "i")], "tiktok"), "tiktok"))
+
+    def test_sign_in_pages(self):
+        self.assertEqual(set(SIGN_IN), {"instagram", "youtube", "tiktok", "twitter"})
+        for platform, (title, url) in SIGN_IN.items():
+            with self.subTest(platform=platform):
+                self.assertTrue(url.startswith("https://"))
+                self.assertTrue(title.startswith("Sign in to "))
+        self.assertIn("accounts.google.com", SIGN_IN["youtube"][1])
+        self.assertIn("youtube.com", SIGN_IN["youtube"][1])
+
     def test_has_session(self):
         jar = cookies_to_dicts([morsel_cookie("sessionid", "v"), morsel_cookie("csrftoken", "t")])
         self.assertTrue(has_session(jar))
@@ -73,15 +100,19 @@ class FakeLoginWindow:
 class FakeEngine:
     def __init__(self):
         self.paths = mock.Mock(cookies_file="C:\\scratch\\auth\\cookies.txt")
+        self.paths.cookies_file_for.side_effect = lambda p: (
+            "C:\\scratch\\auth\\cookies.txt" if p == "instagram" else f"C:\\scratch\\auth\\{p}\\cookies.txt")
         self.reloaded = threading.Event()
+        self.reloaded_for = []
 
-    def reload_auth(self):
+    def reload_auth(self, platform=None):
+        self.reloaded_for.append(platform)
         self.reloaded.set()
         return {"logged_in": True}
 
 
 class ControllerTests(unittest.TestCase):
-    def run_controller(self, batches, writer=None):
+    def run_controller(self, batches, writer=None, platform="instagram", created=None):
         window = FakeLoginWindow(batches)
         engine = FakeEngine()
         toasts = []
@@ -89,7 +120,8 @@ class ControllerTests(unittest.TestCase):
         controller = LoginController(
             engine,
             lambda level, text: toasts.append((level, text)),
-            create_window=lambda *a, **k: window,
+            platform=platform,
+            create_window=lambda *a, **k: (created.append((a, k)) if created is not None else None) or window,
             cookie_writer=writer or (lambda cookies, path: written.append((cookies, path))),
             poll_interval=0.01,
         )
@@ -109,6 +141,23 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual({c["name"] for c in cookies}, {"csrftoken", "sessionid"})
         self.assertTrue(next(c for c in cookies if c["name"] == "sessionid")["http_only"])
         self.assertEqual(toasts[0][0], "success")
+
+    def test_youtube_window_saves_its_own_jar(self):
+        visitor = [morsel_cookie("VISITOR_INFO1_LIVE", "v", domain=".youtube.com")]
+        signed_in = visitor + [morsel_cookie("SAPISID", "a/b", domain=".youtube.com"),
+                               morsel_cookie("SID", "g", domain=".google.com")]
+        created = []
+        _, window, engine, toasts, written = self.run_controller([visitor, signed_in], platform="youtube",
+                                                                 created=created)
+        self.assertTrue(window.destroyed.wait(3))
+        (args, _), = created
+        self.assertEqual(args[0], "Sign in to YouTube")
+        self.assertIn("accounts.google.com", args[1])
+        cookies, path = written[0]
+        self.assertEqual(path, "C:\\scratch\\auth\\youtube\\cookies.txt")
+        self.assertEqual({c["name"] for c in cookies}, {"VISITOR_INFO1_LIVE", "SAPISID"})
+        self.assertEqual(engine.reloaded_for, ["youtube"])
+        self.assertEqual(toasts, [("success", "Signed in. YouTube session saved.")])
 
     def test_user_closing_the_window_does_nothing(self):
         controller, window, engine, toasts, written = self.run_controller([[morsel_cookie("csrftoken", "t")]])

@@ -1,12 +1,14 @@
-"""Instagram login window (docs/ARCHITECTURE.md section 5.4).
+"""Sign-in windows of Instagram, YouTube, TikTok and X (docs/ARCHITECTURE.md section 5.6).
 
-A second pywebview window shows the real Instagram login page; the user types the credentials there. This module
-only polls the window's cookie jar until a `sessionid` cookie of instagram.com appears, then hands all instagram.com
-cookies to `app.core.auth.write_netscape_cookies`, tells the engine to reload the session and closes the window.
-It never sees or stores the password.
+A second pywebview window shows the site's real sign-in page; the user types the credentials there. This module
+only polls the window's cookie jar until one of the site's session cookies appears (`app.core.auth.SITES`), then
+hands all cookies of the site's domains to `app.core.auth.write_netscape_cookies` (the platform's own jar), tells
+the engine to reload that sign-in and closes the window. It never sees or stores the password.
 
 HttpOnly finding (verified on pywebview 6.2.1, edgechromium): `window.get_cookies()` goes through the WebView2
-CookieManager and does return HttpOnly cookies (`sessionid` is HttpOnly), so no extra native access is needed.
+CookieManager and does return HttpOnly cookies (`sessionid` is HttpOnly), so no extra native access is needed. It
+returns the cookies of the page the window shows now, so a sign-in that starts on another domain (Google's for
+YouTube) is seen once the window is back on the site.
 """
 
 from __future__ import annotations
@@ -19,17 +21,22 @@ from email.utils import parsedate_to_datetime
 from http.cookies import SimpleCookie
 from typing import Any, Callable, Iterable, Optional
 
+from app.core import auth as authmod
+
 log = logging.getLogger("mediasaver.login")
 
-LOGIN_URL = "https://www.instagram.com/accounts/login/"
-WINDOW_TITLE = "Sign in to Instagram"
+# Window title and the page it opens, per platform. YouTube signs in on Google's page, which returns to YouTube.
+SIGN_IN = {
+    "instagram": ("Sign in to Instagram", "https://www.instagram.com/accounts/login/"),
+    "youtube": ("Sign in to YouTube",
+                "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&hl=en&continue="
+                "https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26hl%3Den"
+                "%26next%3Dhttps%253A%252F%252Fwww.youtube.com%252F"),
+    "tiktok": ("Sign in to TikTok", "https://www.tiktok.com/login"),
+    "twitter": ("Sign in to X", "https://x.com/i/flow/login"),
+}
 POLL_INTERVAL = 1.5
 POLL_TIMEOUT = 20 * 60  # give up after 20 minutes without a session
-
-
-def _is_instagram_domain(domain: str) -> bool:
-    d = (domain or "").lstrip(".").lower()
-    return d == "instagram.com" or d.endswith(".instagram.com")
 
 
 def _parse_expires(raw: Any) -> Optional[float]:
@@ -50,10 +57,11 @@ def _parse_expires(raw: Any) -> Optional[float]:
     return moment.timestamp()
 
 
-def cookies_to_dicts(jar: Iterable[Any]) -> list[dict]:
+def cookies_to_dicts(jar: Iterable[Any], platform: str = "instagram") -> list[dict]:
     """Convert pywebview's `get_cookies()` result (SimpleCookie objects) to the dicts auth.write_netscape_cookies takes.
 
-    Only instagram.com cookies are kept. Dict keys: name, value, domain, path, secure, http_only, expires.
+    Only the cookies of the platform's domains are kept. Dict keys: name, value, domain, path, secure, http_only,
+    expires.
     """
     out: list[dict] = []
     for item in jar:
@@ -61,7 +69,7 @@ def cookies_to_dicts(jar: Iterable[Any]) -> list[dict]:
             continue
         for name, morsel in item.items():
             domain = morsel["domain"] or ""
-            if not _is_instagram_domain(domain):
+            if not authmod.belongs(domain, platform):
                 continue
             out.append(
                 {
@@ -77,28 +85,40 @@ def cookies_to_dicts(jar: Iterable[Any]) -> list[dict]:
     return out
 
 
-def has_session(cookies: Iterable[dict]) -> bool:
-    return any(c["name"] == "sessionid" and c["value"] and _is_instagram_domain(c["domain"]) for c in cookies)
+def has_session(cookies: Iterable[dict], platform: str = "instagram") -> bool:
+    names = authmod.site(platform).session
+    return any(c["name"] in names and c["value"] and authmod.belongs(c["domain"], platform) for c in cookies)
+
+
+def clear_page_sessions(main_window: Any) -> None:
+    """Forget the sites' page sessions of the WebView2 profile (called on a sign-out). WebView2 keeps one cookie
+    store for every window, and pywebview clears all of it; the saved jars of every platform stay."""
+    try:
+        main_window.clear_cookies()
+    except Exception:  # noqa: BLE001
+        log.debug("clear_cookies failed", exc_info=True)
 
 
 def default_cookie_writer(cookies: list[dict], path: Any) -> None:
-    from app.core.auth import write_netscape_cookies  # imported late on purpose
-
-    write_netscape_cookies(cookies, path)
+    authmod.write_netscape_cookies(cookies, path)
 
 
 class LoginController:
-    """Owns at most one login window at a time."""
+    """Owns at most one sign-in window of its platform at a time."""
 
     def __init__(
         self,
         engine: Any,
         toast: Callable[[str, str], None],
+        platform: str = "instagram",
         create_window: Optional[Callable[..., Any]] = None,
         cookie_writer: Callable[[list[dict], Any], None] = default_cookie_writer,
         poll_interval: float = POLL_INTERVAL,
         background_color: str = "#0b0d14",
     ) -> None:
+        if platform not in SIGN_IN:
+            raise ValueError(f"Unknown platform: {platform!r}")
+        self.platform = platform
         self._engine = engine
         self._toast = toast
         self._create_window = create_window
@@ -128,9 +148,10 @@ class LoginController:
                 import webview
 
                 factory = webview.create_window
+            title, url = SIGN_IN[self.platform]
             window = factory(
-                WINDOW_TITLE,
-                LOGIN_URL,
+                title,
+                url,
                 width=480,
                 height=760,
                 min_size=(420, 560),
@@ -143,19 +164,13 @@ class LoginController:
             window.events.closed += lambda *_: closed.set()
             window.events.loaded += self._on_loaded
 
-    def clear_session(self, main_window: Any) -> None:
-        """Forget the Instagram page session of the WebView2 profile (called on app logout)."""
-        try:
-            main_window.clear_cookies()
-        except Exception:  # noqa: BLE001
-            log.debug("clear_cookies failed", exc_info=True)
-
     # -- polling
     def _on_loaded(self, *_: Any) -> None:
         with self._lock:
             if self._poller is not None and self._poller.is_alive():
                 return
-            self._poller = threading.Thread(target=self._poll, args=(self._window, self._closed), name="login-poll", daemon=True)
+            self._poller = threading.Thread(target=self._poll, args=(self._window, self._closed),
+                                            name=f"login-poll-{self.platform}", daemon=True)
             self._poller.start()
 
     def _poll(self, window: Any, closed: threading.Event) -> None:
@@ -165,23 +180,24 @@ class LoginController:
             if closed.is_set():
                 return
             try:
-                cookies = cookies_to_dicts(window.get_cookies())
+                cookies = cookies_to_dicts(window.get_cookies(), self.platform)
             except Exception:  # noqa: BLE001 - window might be navigating or closing
                 log.debug("get_cookies failed", exc_info=True)
                 continue
-            if has_session(cookies):
+            if has_session(cookies, self.platform):
                 self._finish(window, cookies, closed)
                 return
 
     def _finish(self, window: Any, cookies: list[dict], closed: threading.Event) -> None:
+        name = authmod.site(self.platform).name
         try:
-            self._write(cookies, self._engine.paths.cookies_file)
-            self._engine.reload_auth()
+            self._write(cookies, self._engine.paths.cookies_file_for(self.platform))
+            self._engine.reload_auth(self.platform)
         except Exception:  # noqa: BLE001
-            log.exception("saving the Instagram session failed")
-            self._toast("error", "Could not save the Instagram session. See the log for details.")
+            log.exception("saving the %s session failed", name)
+            self._toast("error", f"Could not save the {name} session. See the log for details.")
             return
-        self._toast("success", "Signed in. Instagram session saved.")
+        self._toast("success", f"Signed in. {name} session saved.")
         closed.set()
         try:
             window.destroy()

@@ -1,6 +1,7 @@
 // Bridge layer (docs/BRIDGE_API.md). Registers window.__msEvent before ready(), waits for
-// pywebview (the `pywebviewready` event, ~1.5 s), falls back to the mock in a normal browser or
-// with ?mock=1. Components never touch window.pywebview directly: they use call() and on().
+// pywebview (the `pywebviewready` event). The mock (simulated data, for work on the page in a
+// normal browser) runs only when the address says ?mock=1: an app window whose program is slow to
+// answer never falls back to it. Components never touch window.pywebview directly: they use call() and on().
 
 const listeners = new Map();   // type -> Set<fn>
 const lastPayload = new Map(); // type -> the payload of its last event
@@ -41,6 +42,8 @@ window.__msEvent = (type, payload) => {
   else emit(type, payload);
 };
 
+const PROGRAM_TIMEOUT_MS = 8000; // how long the page waits for the app's program before it reports an error
+
 function waitForPywebview(timeoutMs) {
   return new Promise((resolve) => {
     if (window.pywebview && window.pywebview.api) return resolve(true);
@@ -59,16 +62,14 @@ function waitForPywebview(timeoutMs) {
 /** Connect to the backend and return the initial State. */
 export async function connect() {
   const params = new URLSearchParams(location.search);
-  const forceMock = params.get('mock') === '1';
-  let real = false;
-  if (!forceMock) real = await waitForPywebview(1500);
-  if (real) {
-    backend = window.pywebview.api;
-    mode = 'pywebview';
-  } else {
+  if (params.get('mock') === '1') {
     const mock = await import('./mock-api.js');
     backend = mock.createMock({ params, emit: (t, p) => window.__msEvent(t, p) });
     mode = 'mock';
+  } else {
+    if (!(await waitForPywebview(PROGRAM_TIMEOUT_MS))) throw new Error('The app did not answer.');
+    backend = window.pywebview.api;
+    mode = 'pywebview';
   }
   const state = await call('ready');
   // Deliver anything that arrived while ready() was in flight, then go live.

@@ -1,5 +1,6 @@
 // Settings sheet: every Settings field of BRIDGE_API with English labels, the Appearance group
-// (the kit's theme row), the Instagram block (shown in Instagram mode only), engine versions, the
+// (the kit's theme row), the account block of the current mode (its saved sign-in; Instagram also
+// "When to sign in"), engine versions, the
 // Updates rows of the kit's update control (js/update.js) and the About block. Grows out of the gear button; changes are saved immediately through set_settings and
 // reverted with a toast when the backend rejects them. `mode`, `format` and the `quality_<platform>`
 // keys are set from the main window (js/mode.js, js/quality.js), not here.
@@ -13,7 +14,7 @@ import { mountScaleControl, SCALE_STEPS } from '../vendor/liquid_ui/js/scale.js'
 import { icon } from './icons.js';
 import { escapeHtml, dateTime } from './format.js';
 import { toast } from '../vendor/liquid_ui/js/toast.js';
-import { getMode, getFormat, onPref } from './mode.js';
+import { getMode, getFormat, onPref, PLATFORMS, PLATFORM_NAME } from './mode.js';
 import { updateControl, appVersion } from './update.js';
 
 const TOKENS = [
@@ -22,19 +23,23 @@ const TOKENS = [
   { t: '{date}', d: 'date' },
   { t: '{title}', d: 'title' },
 ];
+// Edge, Chrome, Brave and Opera lock and encrypt their cookies on Windows, so only Firefox can be read.
 const BROWSERS = [
   { value: '', label: 'Don\'t use' },
   { value: 'firefox', label: 'Firefox' },
-  { value: 'edge', label: 'Microsoft Edge' },
-  { value: 'chrome', label: 'Google Chrome' },
-  { value: 'brave', label: 'Brave' },
-  { value: 'opera', label: 'Opera' },
 ];
+// What the account block says while a platform has no saved sign-in.
+const SIGNED_OUT_HINT = {
+  instagram: 'Public Reels download without signing in. Sign in if Instagram asks for it.',
+  youtube: 'Most videos download without signing in. Sign in if YouTube asks to confirm you\'re not a bot or your age.',
+  tiktok: 'Public videos download without signing in. Sign in if TikTok asks for it.',
+  twitter: 'Public posts download without signing in. Sign in for age-restricted or sensitive posts.',
+};
 const SWITCHES = ['h264_compat', 'skip_existing', 'clipboard_watch', 'open_folder_when_done', 'sound_on_done', 'auto_update'];
 
 let sheet, overlay, body;
 let S = null;          // current Settings
-let auth = null;
+let accounts = {};     // platform -> Auth
 let engine = null;
 const ctl = {};        // field -> control
 let appliedScale = null; // the Scale step applied to the window (`window` event), null until the shell reports it
@@ -42,7 +47,7 @@ const shownScale = () => appliedScale ?? (S && S.ui_scale);
 
 export function initSettings(state) {
   S = state.settings;
-  auth = state.auth;
+  accounts = { ...(state.accounts || {}) };
   engine = state.engine;
   sheet = document.getElementById('settings-sheet');
   overlay = new Overlay(sheet, { modal: true, preset: 'sheet' });
@@ -53,8 +58,10 @@ export function initSettings(state) {
     sync();
   });
   on('auth', (a) => {
-    auth = a;
-    renderAuth();
+    if (!a) return;
+    const p = a.platform || 'instagram';
+    accounts[p] = a;
+    renderAuth(p);
   });
   on('engine', (e) => {
     engine = e;
@@ -135,7 +142,7 @@ function build() {
           ${row('H.264 for editing', 'Convert VP9 / AV1 so the file opens right away in Premiere and After Effects; 1440p and 4K take minutes. MP4 only', '<span data-slot="h264_compat"></span>')}
           ${row('Skip downloaded', 'If the file is already in the folder, don\'t download it again', '<span data-slot="skip_existing"></span>')}
           ${row('Simultaneous downloads', 'How many items download in parallel, for both modes', '<span data-slot="concurrency"></span>')}
-          ${row('Browser cookies', 'A fallback when a site asks to sign in (private or age-restricted videos)', '<span data-slot="browser_cookies"></span>')}
+          ${row('Browser cookies', 'Firefox\'s cookies, tried after the app\'s own sign-in. Other browsers lock theirs on Windows', '<span data-slot="browser_cookies"></span>')}
         </div>
       </section>
 
@@ -148,13 +155,14 @@ function build() {
         </div>
       </section>
 
-      <section class="set-group" data-platform="instagram">
-        <h3>Instagram</h3>
+      ${PLATFORMS.map((p) => `
+      <section class="set-group" data-platform="${p}">
+        <h3>${PLATFORM_NAME[p]}</h3>
         <div class="set-card">
-          <div class="set-row set-row-col auth-row" data-slot="auth"></div>
-          ${row('When to sign in', 'Auto tries without signing in first, then signs in if refused', '<span data-slot="auth_mode"></span>')}
+          <div class="set-row set-row-col auth-row" data-slot="auth-${p}"></div>
+          ${p === 'instagram' ? row('When to sign in', 'Auto tries without signing in first, then signs in if refused', '<span data-slot="auth_mode"></span>') : ''}
         </div>
-      </section>
+      </section>`).join('')}
 
       <section class="set-group">
         <h3>Engine</h3>
@@ -289,15 +297,16 @@ function build() {
     try {
       if (act === 'choose') await call('choose_output_dir');
       if (act === 'logs') await call('open_logs');
-      if (act === 'login') await call('login');
+      const p = b.dataset.platform || 'instagram';
+      if (act === 'login') await call('login', p);
       if (act === 'logout') {
-        await call('logout');
-        toast('info', 'Signed out of Instagram, session deleted');
+        await call('logout', p);
+        toast('info', `Signed out of ${PLATFORM_NAME[p]}, session deleted`);
       }
       if (act === 'import') {
-        const a = await call('import_cookies_file');
+        const a = await call('import_cookies_file', p);
         if (a && a.logged_in) toast('success', 'Cookies imported, signed in');
-        else if (a) toast('warning', 'The file has no valid Instagram session');
+        else if (a) toast('warning', `The file has no valid ${PLATFORM_NAME[p]} session`);
       }
       if (act === 'update') await call('update_engine');
     } catch (err) {
@@ -307,7 +316,7 @@ function build() {
   body.querySelector('.sheet-close').addEventListener('click', () => overlay.close());
   body.querySelectorAll('.btn, .icon-btn').forEach((b) => gel(b));
   sync();
-  renderAuth();
+  PLATFORMS.forEach(renderAuth);
   renderVersions();
   renderMode();
 }
@@ -356,15 +365,17 @@ function sync() {
   if (!busy('browser_cookies')) ctl.browser_cookies.set(S.browser_cookies || '');
 }
 
-function renderAuth() {
-  const box = body.querySelector('[data-slot="auth"]');
-  const a = auth || { logged_in: false };
+function renderAuth(platform) {
+  const box = body.querySelector(`[data-slot="auth-${platform}"]`);
+  if (!box) return;
+  const a = accounts[platform] || { logged_in: false };
+  const pa = `data-platform="${platform}"`;
   const src = a.source === 'import' ? 'from cookies.txt' : a.source === 'session' ? 'via the sign-in window' : '';
   box.innerHTML = a.logged_in
     ? `<div class="auth-status is-on"><span class="auth-ic">${icon('user')}</span><div><b>Signed in</b><small>${[a.user_id ? `ID ${escapeHtml(a.user_id)}` : '', src, a.saved_at ? `saved ${escapeHtml(dateTime(a.saved_at))}` : ''].filter(Boolean).join(' · ')}</small></div></div>
-       <div class="auth-actions"><button type="button" class="btn btn-s" data-act="import">${icon('import')}<span>Import cookies.txt</span></button><button type="button" class="btn btn-s btn-danger" data-act="logout">${icon('logout')}<span>Sign out</span></button></div>`
-    : `<div class="auth-status"><span class="auth-ic">${icon('user')}</span><div><b>Not signed in</b><small>Public Reels download without signing in. Sign in if Instagram asks for it.</small></div></div>
-       <div class="auth-actions"><button type="button" class="btn btn-tinted btn-s" data-act="login">${icon('user')}<span>Sign in to Instagram</span></button><button type="button" class="btn btn-s" data-act="import">${icon('import')}<span>Import cookies.txt</span></button></div>`;
+       <div class="auth-actions"><button type="button" class="btn btn-s" data-act="import" ${pa}>${icon('import')}<span>Import cookies.txt</span></button><button type="button" class="btn btn-s btn-danger" data-act="logout" ${pa}>${icon('logout')}<span>Sign out</span></button></div>`
+    : `<div class="auth-status"><span class="auth-ic">${icon('user')}</span><div><b>Not signed in</b><small>${SIGNED_OUT_HINT[platform]}</small></div></div>
+       <div class="auth-actions"><button type="button" class="btn btn-tinted btn-s" data-act="login" ${pa}>${icon('user')}<span>Sign in to ${PLATFORM_NAME[platform]}</span></button><button type="button" class="btn btn-s" data-act="import" ${pa}>${icon('import')}<span>Import cookies.txt</span></button></div>`;
   box.querySelectorAll('.btn').forEach((b) => gel(b));
 }
 

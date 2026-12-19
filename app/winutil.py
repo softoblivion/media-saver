@@ -483,6 +483,7 @@ WM_DISPLAYCHANGE = 0x007E
 WM_NCDESTROY = 0x0082
 WM_NCCALCSIZE = 0x0083
 WM_NCLBUTTONDOWN = 0x00A1
+WM_NCLBUTTONDBLCLK = 0x00A3
 WM_SYSCOMMAND = 0x0112
 WM_ENTERSIZEMOVE = 0x0231
 WM_EXITSIZEMOVE = 0x0232
@@ -853,6 +854,8 @@ class ResizableHook:
                 style.styleNew = self._style(style.styleNew)  # WinForms rewrites the style from its own view
             elif msg == WM_SYSCOMMAND and (int(wparam) & 0xFFF0) == SC_MAXIMIZE:
                 return 0  # system menu, title-bar double click, keyboard
+            elif msg == WM_NCLBUTTONDBLCLK:
+                return 0  # a double click on the top or bottom sizing border would maximize vertically
             elif msg == WM_SIZE and int(wparam) == SIZE_MAXIMIZED:
                 _user32.PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0)
             elif msg == WM_ENTERSIZEMOVE:

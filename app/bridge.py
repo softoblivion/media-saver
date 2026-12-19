@@ -17,7 +17,7 @@ import time
 from typing import Any, Callable, Optional
 
 from app import winutil
-from app.core.settings import DEFAULT_SCALE, SCALE_STEPS, normalize_scale
+from app.core.settings import DEFAULT_SCALE, PLATFORMS, SCALE_STEPS, normalize_scale
 
 WINDOW_DRAG_PARTS = ("move", "top", "top-left", "top-right")
 
@@ -242,7 +242,7 @@ class Bridge:
         self,
         engine: Any,
         pump: EventPump,
-        login_opener: Optional[Callable[[], None]] = None,
+        login_opener: Optional[Callable[[str], None]] = None,
     ) -> None:
         self._engine = engine
         self._pump = pump
@@ -261,7 +261,8 @@ class Bridge:
         self._window = window
         self._pump.set_deliver(lambda script: window.run_js(script))
 
-    def _set_login_opener(self, opener: Callable[[], None]) -> None:
+    def _set_login_opener(self, opener: Callable[[str], None]) -> None:
+        """`opener(platform)` opens that platform's sign-in window."""
         self._login_opener = opener
 
     def _set_logout_hook(self, hook: Callable[[], None]) -> None:
@@ -497,26 +498,37 @@ class Bridge:
         threading.Thread(target=self._close_window, name="window-close", daemon=True).start()
         return None
 
-    # -- Instagram session
+    # -- saved sign-ins (one per platform; null = Instagram)
+    @staticmethod
+    def _account(platform: Any) -> str:
+        if platform is None or platform == "":
+            return "instagram"
+        if platform not in PLATFORMS:
+            raise BridgeError(f"Unknown platform: {platform}")
+        return platform
+
     @_api
-    def login(self):
+    def login(self, platform=None):
+        platform = self._account(platform)
         if self._login_opener is None:
             raise BridgeError("The sign-in window is not available in this launch mode.")
-        self._login_opener()
+        self._login_opener(platform)
         return None
 
     @_api
-    def logout(self):
-        auth = self._engine.logout()
+    def logout(self, platform=None):
+        self._account(platform)
+        auth = self._engine.logout(platform)
         if self._logout_hook is not None:
             try:
-                self._logout_hook()  # also forget the Instagram page session of the WebView2 profile
+                self._logout_hook()  # also forget the sites' page sessions of the WebView2 profile
             except Exception:  # noqa: BLE001
                 log.exception("logout hook failed")
         return auth
 
     @_api
-    def import_cookies_file(self):
+    def import_cookies_file(self, platform=None):
+        self._account(platform)
         if self._window is None:
             return None
         result = self._window.create_file_dialog(
@@ -527,7 +539,7 @@ class Bridge:
         if not result:
             return None
         path = result[0] if isinstance(result, (list, tuple)) else result
-        return self._engine.import_cookies_file(str(path))
+        return self._engine.import_cookies_file(str(path), platform)
 
     # -- clipboard and browser
     @_api

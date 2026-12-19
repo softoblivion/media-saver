@@ -77,6 +77,14 @@ class FakePaths:
         for d in (self.bin_dir, self.auth_dir, self.logs_dir, self.webview_dir):
             d.mkdir(parents=True, exist_ok=True)
 
+    def cookies_file_for(self, platform: str) -> Path:
+        if platform == "instagram":
+            return self.cookies_file
+        _check_platform(platform)
+        folder = self.auth_dir / platform
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / "cookies.txt"
+
 
 def _thumbnail_data_uri(seed: int) -> str:
     """Tiny gradient PNG (stdlib only), 90x160, as a data URI."""
@@ -131,6 +139,9 @@ def _match_link(token: str) -> Optional[tuple[str, str, str, str]]:
         return "twitter", "post", m.group(2), f"https://x.com/{m.group(1) or 'i'}/status/{m.group(2)}"
     return None
 
+
+# The cookie that marks a saved sign-in, per platform (a subset of app.core.auth.SITES).
+_SESSION_COOKIES = {"instagram": "sessionid", "youtube": "SAPISID", "tiktok": "sessionid", "twitter": "auth_token"}
 
 _EXTRACTOR_MESSAGES = {
     "youtube": "YouTube changed something and the video could not be read. Try again later.",
@@ -287,7 +298,7 @@ class FakeEngine:
                 "app_version": self._app_version,
                 "engine": _deep(self._engine_status),
                 "update": dict(self._update),
-                "auth": self.auth_status(),
+                "accounts": {p: self.auth_status(p) for p in PLATFORMS},
                 "settings": dict(self._settings),
                 "jobs": [_deep(self._jobs[i]) for i in reversed(self._order) if i in self._jobs],
             }
@@ -496,7 +507,7 @@ class FakeEngine:
                     "code": "login_required" if instagram else "extractor",
                     "message": ("Instagram won't show this video without signing in. Sign in to Instagram in the app."
                                 if instagram else _EXTRACTOR_MESSAGES.get(platform, _EXTRACTOR_MESSAGES["youtube"])),
-                    "can_login": instagram and not self.auth_status()["logged_in"],
+                    "can_login": instagram and not self.auth_status("instagram")["logged_in"],
                     "log_path": str(self.paths.logs_dir / f"{job_id}.log"),
                 },
             )
@@ -802,11 +813,12 @@ class FakeEngine:
         with self._lock:
             return self._update["stage"] == "ready" and bool(self._update["can_apply"])
 
-    # -- auth
-    def _read_cookie_names(self) -> dict[str, str]:
+    # -- auth (one saved sign-in per platform; None = Instagram)
+    def _read_cookie_names(self, platform: str) -> dict[str, str]:
         out: dict[str, str] = {}
         try:
-            for line in self.paths.cookies_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            text = self.paths.cookies_file_for(platform).read_text(encoding="utf-8", errors="replace")
+            for line in text.splitlines():
                 line = line.replace("#HttpOnly_", "")
                 parts = line.split("\t")
                 if len(parts) >= 7 and not line.startswith("#"):
@@ -815,35 +827,39 @@ class FakeEngine:
             pass
         return out
 
-    def auth_status(self) -> dict:
-        cookies = self._read_cookie_names()
-        if "sessionid" not in cookies:
-            return {"logged_in": False, "user_id": None, "source": None, "saved_at": None}
+    def auth_status(self, platform: Optional[str] = None) -> dict:
+        platform = platform or "instagram"
+        cookies = self._read_cookie_names(platform)
+        if _SESSION_COOKIES[platform] not in cookies:
+            return {"platform": platform, "logged_in": False, "user_id": None, "source": None, "saved_at": None}
         try:
-            saved_at = self.paths.cookies_file.stat().st_mtime
+            saved_at = self.paths.cookies_file_for(platform).stat().st_mtime
         except OSError:
             saved_at = None
-        return {"logged_in": True, "user_id": cookies.get("ds_user_id"), "source": "session", "saved_at": saved_at}
+        return {"platform": platform, "logged_in": True,
+                "user_id": cookies.get("ds_user_id") if platform == "instagram" else None,
+                "source": "session", "saved_at": saved_at}
 
-    def reload_auth(self) -> dict:
-        status = self.auth_status()
+    def reload_auth(self, platform: Optional[str] = None) -> dict:
+        status = self.auth_status(platform)
         self._emit("auth", status)
         return status
 
-    def logout(self) -> dict:
+    def logout(self, platform: Optional[str] = None) -> dict:
         try:
-            self.paths.cookies_file.unlink()
+            self.paths.cookies_file_for(platform or "instagram").unlink()
         except OSError:
             pass
-        return self.reload_auth()
+        return self.reload_auth(platform)
 
-    def import_cookies_file(self, path: str) -> dict:
+    def import_cookies_file(self, path: str, platform: Optional[str] = None) -> dict:
+        platform = platform or "instagram"
         src = Path(path)
         text = src.read_text(encoding="utf-8", errors="replace")
-        if "sessionid" not in text:
-            raise ValueError("The file has no Instagram sessionid cookie.")
-        shutil.copyfile(src, self.paths.cookies_file)
-        status = self.auth_status()
+        if _SESSION_COOKIES[platform] not in text:
+            raise ValueError(f"The file has no {_SESSION_COOKIES[platform]} cookie.")
+        shutil.copyfile(src, self.paths.cookies_file_for(platform))
+        status = self.auth_status(platform)
         status["source"] = "import"
         self._emit("auth", status)
         return status

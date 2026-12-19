@@ -375,7 +375,8 @@ class JobTests(FakeBase):
 
     def test_state_has_all_sections_and_settings_keys(self):
         state = self.engine.get_state()
-        self.assertEqual(set(state), {"app_version", "engine", "update", "auth", "settings", "jobs"})
+        self.assertEqual(set(state), {"app_version", "engine", "update", "accounts", "settings", "jobs"})
+        self.assertEqual(set(state["accounts"]), {"instagram", "youtube", "tiktok", "twitter"})
         self.assertEqual(state["update"]["stage"], "idle")
         for key in ("mode", "format", "auto_download_updates", "update_channel",
                     "open_folder_when_done"):

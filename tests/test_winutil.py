@@ -330,6 +330,14 @@ class WindowProcedureTest(unittest.TestCase):
         self.send(winutil.WM_SIZE, winutil.SIZE_MAXIMIZED)
         self.assertEqual(self.user32.posted, [(winutil.WM_SYSCOMMAND, winutil.SC_RESTORE)])
 
+    def test_a_double_click_on_the_sizing_border_is_swallowed(self):
+        # Windows maximizes the window vertically on a double click of its top or bottom border; the window
+        # cannot be maximized, so no non-client double click reaches the original procedure.
+        for hit in (15, 12, 10, 11, 16, 17):  # HTBOTTOM, HTTOP, HTLEFT, HTRIGHT, HTBOTTOMLEFT, HTBOTTOMRIGHT
+            with self.subTest(hit=hit):
+                self.assertEqual(self.send(winutil.WM_NCLBUTTONDBLCLK, hit), 0)
+        self.assertEqual(self.user32.calls, 0)
+
     def test_the_page_owns_the_top_edge(self):
         params = winutil._NCCALCSIZE_PARAMS()
         params.rgrc[0].left, params.rgrc[0].top = 100, 50

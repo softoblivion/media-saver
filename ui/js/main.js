@@ -193,14 +193,17 @@ async function boot() {
     setFocused(!!w.focused);
     if (w.focused) activity();
   });
-  let loggedIn = !!(state.auth && state.auth.logged_in);
+  // Per platform: a new sign-in retries that platform's jobs that failed for lack of it.
+  const loggedIn = Object.fromEntries(Object.entries(state.accounts || {}).map(([p, a]) => [p, !!(a && a.logged_in)]));
   on('auth', (a) => {
-    const now = !!(a && a.logged_in);
-    if (now && !loggedIn) {
-      const n = retryLoginFailures();
-      if (n) toast('info', `Retrying after sign-in: ${nItems(n, 'instagram')}`);
+    if (!a) return;
+    const p = a.platform || 'instagram';
+    const now = !!a.logged_in;
+    if (now && !loggedIn[p]) {
+      const n = retryLoginFailures(p);
+      if (n) toast('info', `Retrying after sign-in: ${nItems(n, p)}`);
     }
-    loggedIn = now;
+    loggedIn[p] = now;
   });
 
   document.body.classList.add('is-ready');

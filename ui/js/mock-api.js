@@ -400,7 +400,23 @@ export function createMock({ params, emit }) {
   } catch {
     // storage unavailable: the default stays
   }
-  let auth = { logged_in: false, user_id: null, source: null, saved_at: null };
+  // One saved sign-in per platform (BRIDGE_API Auth); `auth` is Instagram's.
+  const PLATFORM_LIST = ['instagram', 'youtube', 'tiktok', 'twitter'];
+  const NAMES = { instagram: 'Instagram', youtube: 'YouTube', tiktok: 'TikTok', twitter: 'X' };
+  const signedOut = (platform) => ({ platform, logged_in: false, user_id: null, source: null, saved_at: null });
+  const accounts = Object.fromEntries(PLATFORM_LIST.map((p) => [p, signedOut(p)]));
+  let auth = accounts.instagram;
+  const setAccount = (a) => {
+    accounts[a.platform] = a;
+    if (a.platform === 'instagram') auth = a;
+    emit('auth', clone(a));
+    return clone(a);
+  };
+  const accountOf = (platform) => {
+    const p = platform || 'instagram';
+    if (!PLATFORM_LIST.includes(p)) throw new Error(`Unknown platform: ${p}`);
+    return p;
+  };
   let engine = {
     stage: 'starting',
     message: 'Starting the engine…',
@@ -714,9 +730,9 @@ export function createMock({ params, emit }) {
         error: { code: 'login_required', message: 'Instagram requires you to sign in to show this video.', can_login: true, log_path: logPath(j) } });
       return pump();
     }
-    if (ageGate) {
+    if (ageGate && !accounts.youtube.logged_in) {
       setJob({ status: 'error', stage_text: 'Sign-in required', progress: 0, finished_at: now(),
-        error: { code: 'login_required', message: 'YouTube asks to confirm your age for this video. Choose a browser in Settings > Browser cookies, signed in to YouTube, and retry.', can_login: false, log_path: logPath(j) } });
+        error: { code: 'login_required', message: 'YouTube wants a signed-in account for this video. Sign in to YouTube in the app.', can_login: true, log_path: logPath(j) } });
       return pump();
     }
 
@@ -876,7 +892,7 @@ export function createMock({ params, emit }) {
     fp(yt('Zt9pQe4LmS0', 'shorts', { ...ytBase(1, false), status: 'done', stage_text: 'Done', progress: 1, vcodec: 'h264', transcoded: true, filesize: 18.7 * 1048576, finished_at: t + 100 }));
     fp(yt('3JZ_D3ELwOQ', 'video', { ...ytBase(2, true), format: 'mp3', width: null, height: null, fps: null, vcodec: null, acodec: 'mp3', status: 'done', stage_text: 'Done', progress: 1, filesize: 56.3 * 1048576, finished_at: t + 140 }));
     yt('AGEgate0001', 'video', { ...ytBase(3, true), status: 'error', stage_text: 'Sign-in required', progress: 0, finished_at: t + 160,
-      error: { code: 'login_required', message: 'YouTube asks to confirm your age for this video. Choose a browser in Settings > Browser cookies, signed in to YouTube, and retry.', can_login: false, log_path: 'D:\\Apps\\MediaSaver\\media-saver_data\\logs\\jobs\\z.log' } });
+      error: { code: 'login_required', message: 'YouTube wants a signed-in account for this video. Sign in to YouTube in the app.', can_login: true, log_path: 'D:\\Apps\\MediaSaver\\media-saver_data\\logs\\jobs\\z.log' } });
 
     // A few that start running right away, and some that wait in the queue (previews arrive later).
     jobCounter = 10;
@@ -915,7 +931,7 @@ export function createMock({ params, emit }) {
     app_version: APP_VERSION,
     engine: clone(engine),
     update: clone(update),
-    auth: clone(auth),
+    accounts: clone(accounts),
     settings: clone(settings),
     jobs: Array.from(jobs.values()).sort((a, b) => b.created_at - a.created_at).map(pub),
   });
@@ -942,7 +958,7 @@ export function createMock({ params, emit }) {
     auto_update: (v) => typeof v === 'boolean',
     auto_download_updates: (v) => typeof v === 'boolean',
     auth_mode: (v) => ['auto', 'always', 'never'].includes(v),
-    browser_cookies: (v) => ['', 'firefox', 'edge', 'chrome', 'brave', 'opera'].includes(v),
+    browser_cookies: (v) => ['', 'firefox'].includes(v),
     clipboard_watch: (v) => typeof v === 'boolean',
     open_folder_when_done: (v) => typeof v === 'boolean',
     sound_on_done: (v) => typeof v === 'boolean',
@@ -1115,25 +1131,22 @@ export function createMock({ params, emit }) {
       toast('info', `(demo) The app would close now and restart on ${update.latest}`);
       return null;
     },
-    async login() {
-      toast('info', '(demo) Opening the Instagram sign-in window…');
+    async login(platform) {
+      const p = accountOf(platform);
+      toast('info', `(demo) Opening the ${NAMES[p]} sign-in window…`);
       setTimeout(() => {
-        auth = { logged_in: true, user_id: '5839201744', source: 'session', saved_at: now() };
-        emit('auth', clone(auth));
-        toast('success', 'Signed in, session saved');
+        setAccount({ platform: p, logged_in: true, user_id: p === 'instagram' ? '5839201744' : null, source: 'session', saved_at: now() });
+        toast('success', `Signed in. ${NAMES[p]} session saved.`);
       }, 2200 / speed);
       return null;
     },
-    async logout() {
-      auth = { logged_in: false, user_id: null, source: null, saved_at: null };
-      emit('auth', clone(auth));
-      return clone(auth);
+    async logout(platform) {
+      return setAccount(signedOut(accountOf(platform)));
     },
-    async import_cookies_file() {
+    async import_cookies_file(platform) {
+      const p = accountOf(platform);
       await sleep(500);
-      auth = { logged_in: true, user_id: '5839201744', source: 'import', saved_at: now() };
-      emit('auth', clone(auth));
-      return clone(auth);
+      return setAccount({ platform: p, logged_in: true, user_id: p === 'instagram' ? '5839201744' : null, source: 'import', saved_at: now() });
     },
     async read_clipboard() { return clipboard; },
     async copy_text(text) {

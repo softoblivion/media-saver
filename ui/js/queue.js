@@ -12,7 +12,7 @@ import { icon, kindGlyph } from './icons.js';
 import { bytes, speed, eta, duration, codec, escapeHtml, timeAgo, shortLink } from './format.js';
 import { toast } from '../vendor/liquid_ui/js/toast.js';
 import { setGhosts, activity } from './scene.js';
-import { getMode, onPref } from './mode.js';
+import { getMode, onPref, PLATFORM_NAME } from './mode.js';
 
 // Format toggle of a queued card (MP4 / MP3). Plain markup with a CSS thumb: a queue may hold
 // hundreds of cards, so it has no lens and no springs; clicks on [data-act="fmt"] are delegated.
@@ -58,7 +58,7 @@ const EMPTY_COPY = {
 const jobs = new Map();   // id -> job (every platform)
 const cards = new Map();  // id -> element
 let list, scroller, empty, head, counts;
-let auth = { logged_in: false };
+let accounts = {};  // platform -> Auth (its saved sign-in)
 let progressEase = null;
 
 const platformOf = (j) => j.platform || 'instagram';
@@ -74,7 +74,7 @@ export function initQueue(state) {
   empty = document.getElementById('q-empty');
   head = document.getElementById('q-head');
   counts = document.getElementById('q-counts');
-  auth = state.auth || auth;
+  accounts = { ...(state.accounts || {}) };
   progressEase = springEasing(SPRINGS.smooth);
   new Lens(head, 'capsule');
   // The split button squishes as one pill; its halves get no gel of their own.
@@ -99,8 +99,10 @@ export function initQueue(state) {
   on('job', upsert);
   on('job_removed', ({ id }) => removeCard(id));
   on('auth', (a) => {
-    auth = a;
-    for (const j of jobs.values()) if (j.status === 'error') patch(cards.get(j.id), j);
+    if (!a) return;
+    const p = a.platform || 'instagram';
+    accounts[p] = a;
+    for (const j of jobs.values()) if (j.status === 'error' && platformOf(j) === p) patch(cards.get(j.id), j);
   });
   onPref('mode', onModeChange);
   scroller.addEventListener('scroll', () => head.classList.toggle('is-scrolled', scroller.scrollTop > 4), { passive: true });
@@ -427,15 +429,16 @@ function patch(el, j) {
   el.classList.toggle('has-error', !!showErr);
   if (showErr) {
     set(el, '.jc-err-text', j.error.message || 'Download failed');
-    // Sign-in exists for Instagram only; errors of the other platforms show the core's message as is.
-    const igLogin = platform === 'instagram' && j.error.can_login;
-    const canLogin = igLogin && !auth.logged_in;
-    const key = `${canLogin}|${igLogin && auth.logged_in}|${!!j.error.log_path}`;
+    // Each platform has its own sign-in: the card offers the one of its platform.
+    const offer = !!j.error.can_login;
+    const signedIn = !!(accounts[platform] && accounts[platform].logged_in);
+    const canLogin = offer && !signedIn;
+    const key = `${canLogin}|${offer && signedIn}|${!!j.error.log_path}`;
     if (st.errKey !== key) {
       st.errKey = key;
       const btns = [];
-      if (canLogin) btns.push(`<button type="button" class="btn btn-tinted btn-s" data-act="login">${icon('user')}<span>Sign in to Instagram</span></button>`);
-      else if (igLogin && auth.logged_in) btns.push(`<button type="button" class="btn btn-s" data-act="retry">${icon('retry')}<span>Retry signed in</span></button>`);
+      if (canLogin) btns.push(`<button type="button" class="btn btn-tinted btn-s" data-act="login">${icon('user')}<span>Sign in to ${PLATFORM_NAME[platform] || 'Instagram'}</span></button>`);
+      else if (offer && signedIn) btns.push(`<button type="button" class="btn btn-s" data-act="retry">${icon('retry')}<span>Retry signed in</span></button>`);
       if (j.error.log_path) btns.push(`<button type="button" class="btn btn-ghost btn-s" data-act="logs">${icon('logs')}<span>Log</span></button>`);
       const box = el.querySelector('.jc-err-actions');
       box.innerHTML = btns.join('');
@@ -583,7 +586,7 @@ async function onAction(e) {
     case 'open': return run('open_file', id);
     case 'reveal': return run('reveal_file', id);
     case 'logs': return run('open_logs');
-    case 'login': return run('login');
+    case 'login': return run('login', platformOf(jobs.get(id) || {}));
   }
 }
 
@@ -710,11 +713,11 @@ async function resumeShown() {
   }
 }
 
-/** After a successful Instagram sign-in, retry the Instagram jobs that failed only for lack of it. */
-export function retryLoginFailures() {
+/** After a successful sign-in to a platform, retry its jobs that failed only for lack of it. */
+export function retryLoginFailures(platform = 'instagram') {
   let n = 0;
   for (const j of jobs.values()) {
-    if (platformOf(j) === 'instagram' && j.status === 'error' && j.error && j.error.code === 'login_required') {
+    if (platformOf(j) === platform && j.status === 'error' && j.error && j.error.code === 'login_required') {
       call('retry', j.id).catch(() => {});
       n++;
     }

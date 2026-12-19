@@ -11,7 +11,6 @@ import argparse
 import logging
 import logging.handlers
 import os
-import socket
 import sys
 import threading
 from pathlib import Path
@@ -19,6 +18,7 @@ from typing import Any, Optional
 
 from app import __version__, winutil
 from app.bridge import Bridge, EventPump
+from app.pageserver import PageServer
 from app.core.settings import DEFAULT_SCALE, SCALE_STEPS, normalize_scale
 
 WINDOW_TITLE = "Media Saver"
@@ -64,18 +64,6 @@ def resolve_icon() -> Optional[str]:
         if candidate.is_file():
             return str(candidate)
     return None
-
-
-def pick_http_port() -> int:
-    """First free port from the fixed range; 0 lets pywebview fall back to its own choice."""
-    for port in range(HTTP_PORT_FIRST, HTTP_PORT_FIRST + HTTP_PORT_TRIES):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            try:
-                probe.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            return port
-    return 0
 
 
 def setup_logging(log_dir: Path, debug: bool) -> None:
@@ -169,11 +157,15 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     import webview  # imported late: pulls in pythonnet and WinForms
 
-    from app.login import LoginController
+    from app.login import SIGN_IN, LoginController, clear_page_sessions
+
+    # The page server holds its port from here on (a probe that lets the port go leaves it to any program).
+    pages = PageServer(index.parent)
+    pages.start(HTTP_PORT_FIRST, HTTP_PORT_TRIES)
 
     bridge = Bridge(engine, pump)
-    login = LoginController(engine, bridge._toast)
-    bridge._set_login_opener(login.open)
+    logins = {platform: LoginController(engine, bridge._toast, platform=platform) for platform in SIGN_IN}
+    bridge._set_login_opener(lambda platform: logins[platform].open())
 
     # The first place and size, so the form opens about where it ends up; the frame sets it exactly once shown.
     _, rect, monitor = winutil.start_layout(_setting(engine, "window"), winutil.list_monitors(),
@@ -181,7 +173,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     first_scale = monitor.scale if monitor else 1.0
     window = webview.create_window(
         WINDOW_TITLE,
-        url=str(index),
+        url=pages.url,
         js_api=bridge,
         width=int(rect[2] / first_scale),
         height=int(rect[3] / first_scale),
@@ -196,7 +188,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         background_color=BACKGROUND,
     )
     bridge._attach_window(window)
-    bridge._set_logout_hook(lambda: login.clear_session(window))
+    bridge._set_logout_hook(lambda: clear_page_sessions(window))
 
     started = threading.Event()
 
@@ -221,11 +213,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             debug=args.debug,
             private_mode=False,
             storage_path=_webview_dir(engine),
-            http_port=pick_http_port(),
             icon=resolve_icon(),
         )
     finally:
         bridge._shutdown()
+        pages.stop()
         log.info("Media Saver stopped")
         logging.shutdown()
     # Non-daemon .NET / WebView2 helper threads can keep the process alive after the last window is gone.
@@ -428,21 +420,38 @@ def _point(x: int, y: int) -> Any:
 
 
 def _on_ui_thread(window: Any, fn, wait: bool = True) -> None:
-    """Run `fn` on the WinForms UI thread (pywebview calls event handlers and API methods on worker threads);
-    `wait=False` queues it and returns at once."""
+    """Run `fn` on the WinForms UI thread (pywebview calls event handlers and API methods on worker threads), once:
+    its error reaches the caller. `wait=False` queues it and returns at once; a queued call that fails is logged,
+    since nothing waits for it. Without a UI thread to hand it to (no form yet, or already on it) it runs here."""
+    outcome: dict[str, Any] = {}
+
+    def run() -> None:
+        try:
+            outcome["value"] = fn()
+        except BaseException as error:  # noqa: BLE001 - carried back to the caller's thread
+            outcome["error"] = error
+
+    def posted() -> None:
+        try:
+            fn()
+        except Exception:  # noqa: BLE001 - an exception must not reach the WinForms message loop
+            log.exception("a queued window update failed")
+
     native = getattr(window, "native", None)
     try:
         if native is not None and native.InvokeRequired:
             from System import Action  # pythonnet
 
-            if wait:
-                native.Invoke(Action(fn))
-            else:
-                native.BeginInvoke(Action(fn))
-            return
-    except Exception:  # noqa: BLE001
+            if not wait:
+                native.BeginInvoke(Action(posted))
+                return
+            native.Invoke(Action(run))
+    except Exception:  # noqa: BLE001 - the hand-off itself failed, before `fn` ran
         log.debug("UI-thread invoke failed; running directly", exc_info=True)
-    fn()
+    if not outcome:
+        run()
+    if "error" in outcome:
+        raise outcome["error"]
 
 
 def _setup_native_window(window: Any, bridge: Bridge) -> None:
