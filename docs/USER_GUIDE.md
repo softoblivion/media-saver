@@ -28,9 +28,13 @@ of the current platform's downloads were interrupted and offers **Resume**, whic
 nothing starts until it is pressed. A click elsewhere on the row or its **×** closes it; the interrupted cards keep
 their own **Retry**.
 
-If Instagram refuses a reel without an account, the card offers **Sign in to Instagram**. After sign-in, the
-failed jobs retry automatically. YouTube, TikTok and X videos that require a signed-in viewer (age-restricted,
-members-only, sensitive content) can use the cookies of a browser chosen in Settings.
+Every platform has its own sign-in. When a site refuses a video without an account (an Instagram reel for
+followers, a YouTube "confirm you're not a bot" check or an age gate, an age-restricted TikTok or X post), the card
+offers **Sign in to Instagram**, **Sign in to YouTube**, **Sign in to TikTok** or **Sign in to X**. The site's own
+sign-in page opens in a separate window (YouTube signs in on Google's page); once you are signed in the window
+closes, the session is saved for that platform only, and the platform's failed jobs retry automatically. The same
+sign-in, **Import cookies.txt** and **Sign out** are in Settings, in the block of the current platform. A download
+always tries without an account first and uses the saved sign-in only when the site asks for it.
 
 ## Window
 
@@ -73,7 +77,7 @@ Stored in `media-saver_data\settings.json`. The second column names where the se
 | `h264_compat` | Settings > Downloads > **H.264 for editing** | `true` | Guarantee H.264 / AAC output for video editors (MP4 only) |
 | `skip_existing` | Settings > Downloads > **Skip downloaded** | `true` | Mark a job done when the target file already exists |
 | `concurrency` | Settings > Downloads > **Simultaneous downloads** | `2` | Parallel downloads, 1–4, shared by both modes |
-| `browser_cookies` | Settings > Downloads > **Browser cookies** | *(empty)* | Optional browser to read cookies from: `firefox`, `edge`, `chrome`, `brave`, `opera` (every platform) |
+| `browser_cookies` | Settings > Downloads > **Browser cookies** | *(empty)* | `firefox`: Firefox's cookies, tried after the platform's own sign-in (every platform). Edge, Chrome, Brave and Opera lock and encrypt their cookies on Windows, so no other program can read them; a choice of theirs from an older version reads as empty |
 | `clipboard_watch` | Settings > Behavior > **Watch the clipboard** | `true` | Offer links found in the clipboard on window focus |
 | `open_folder_when_done` | Settings > Behavior > **Open folder when done** | `false` | Open the output folder when the queue drains |
 | `sound_on_done` | Settings > Behavior > **Sound when a download finishes** | `true` | Play a short sound when a download finishes |
@@ -123,15 +127,17 @@ environment variable); nothing is written to the user profile:
 | Path | Content |
 |---|---|
 | `bin\` | Engine executables and their version records |
-| `auth\cookies.txt` | Session cookies from the in-app sign-in (Netscape format) |
-| `settings.json`, `history.json` | Preferences and the last 300 finished jobs of every platform; a `history.json` that cannot be read is kept as `history.json.bad` (then `.bad-2`, …) and the list starts empty |
+| `auth\cookies.txt` | Instagram's session cookies from the in-app sign-in or an imported file (Netscape format) |
+| `auth\youtube\`, `auth\tiktok\`, `auth\twitter\` | The same for YouTube, TikTok and X (`cookies.txt` and its `auth.json`) |
+| `settings.json`, `history.json` | Preferences and the last 300 finished jobs of every platform; a file that cannot be read is kept as `<name>.bad` (then `.bad-2`, …) and the app starts from the defaults or an empty list |
 | `cache\` | Thumbnails and per-job working files |
 | `logs\` | `app.log`, `shell.log` and full engine output of failed jobs |
-| `webview\` | WebView2 profile of the sign-in window |
+| `webview\` | WebView2 profile of the window and the sign-in windows |
 | `updates\` | Downloaded app updates and `apply.log` |
 
-The app never sees or stores the Instagram password: sign-in happens on Instagram's own page. **Sign out** deletes
-the cookie file and clears the WebView2 cookies. Network traffic goes only to Instagram, YouTube, TikTok, X,
+The app never sees or stores a password: sign-in happens on the site's own page. **Sign out** deletes that
+platform's cookie file and clears the cookies of the WebView2 profile (the saved sign-ins of the other platforms
+stay). Network traffic goes only to Instagram, YouTube, TikTok, X,
 GitHub and Codeberg (engine and app updates).
 
 > [!TIP]
@@ -177,11 +183,21 @@ keep the original VP9 / AV1 stream.
 **Instagram says it needs a sign-in.** Some reels are served only to accounts. Press **Sign in to Instagram** on the
 card; the login happens on Instagram's own page and the failed jobs retry by themselves.
 
-**YouTube asks to confirm you are not a bot.** Choose a browser under *Browser cookies* in Settings; the engine then
-uses that browser's YouTube session.
+**YouTube asks to confirm you are not a bot.** YouTube asks this of some connections and for age-restricted videos.
+Press **Sign in to YouTube** on the card and sign in on Google's page; the failed videos retry by themselves. If
+YouTube later says the saved sign-in was rejected, sign in again: YouTube replaces the session when the same account
+is used in a browser for a long time.
+
+**Google says "This browser or app may not be secure".** Google refuses some sign-ins in windows embedded in other
+apps. Sign in to YouTube in Firefox and either choose **Firefox** under *Browser cookies*, or export the
+youtube.com cookies with a cookies.txt extension and use **Import cookies.txt** in Settings > YouTube.
 
 **An X post or a TikTok says it needs a sign-in.** Age-restricted and sensitive posts are served to signed-in users
-only. Choose a browser under *Browser cookies* in Settings where you are signed in to that site and retry.
+only. Press **Sign in to X** or **Sign in to TikTok** on the card.
+
+**Browser cookies from Edge or Chrome do not work.** Chromium browsers on Windows lock their cookie database while
+they run and encrypt it so that no other program can read it, which is why the list offers only Firefox. Use the
+app's own sign-in instead.
 
 **TikTok says the video is blocked for my network.** TikTok refuses some posts by region or IP; the app reports it
 as is. A photo post (slideshow) has no video to save.

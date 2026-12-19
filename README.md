@@ -58,7 +58,7 @@ and on up-to-date Windows 10). No installer, no admin rights.
 | **Queue that recovers** | Downloads interrupted by closing the app are offered for **Resume** at the next start; **Retry failed** starts every failed item of the list again; a finished file that was moved or deleted can be downloaded again. A download waits up to 5 minutes without data (a conversion 10 minutes without progress) and shows the wait on its card; a slow download that keeps receiving data is never stopped. |
 | **Resizable window** | Drag any edge or corner; the window keeps its size and place for the next start. Each screen gets the largest Scale step that fits it, so the window and its title bar always stay on screen. |
 | **Self-updating app** | New releases are detected on launch, every 5 minutes and on request, downloaded in the background into the data folder (a setting, on by default), verified by size and SHA-256 and installed with one click on **Restart**. |
-| **In-app sign-in** | Reels that require an account are handled through Instagram's own login page in a separate window; only the resulting session cookies are stored locally. |
+| **In-app sign-in** | Videos that require an account are handled through the site's own sign-in page (Instagram, YouTube through Google, TikTok, X) in a separate window; each platform keeps its own session cookies locally, and a download uses them only when the site asks. |
 | **Liquid Glass UI** | SVG displacement-map refraction, specular rims, spring physics, morphing controls, four colour themes (Dusk, Nova, Frost, Bloom), a Scale setting from 100 to 200 %, embedded Sora and Geist Mono fonts; animation loops stop when nothing moves. |
 
 ## How it works
@@ -100,7 +100,7 @@ powershell -ExecutionPolicy Bypass -File build\build.ps1
 ```
 
 The script creates `.venv`, installs the dependencies, runs the unit tests, generates the icon and produces
-`release\MediaSaver.exe` (one-file PyInstaller build, about 12 MB) with `release\SHA256SUMS`. `-Shortcut` also
+`release\MediaSaver.exe` (one-file PyInstaller build, about 14 MB) with `release\SHA256SUMS`. `-Shortcut` also
 places a desktop shortcut.
 
 | Task | Command |
