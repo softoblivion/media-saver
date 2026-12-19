@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zipfile
 
 from app.core.downloader import ProcessResult
@@ -278,6 +279,84 @@ class UpdaterTest(unittest.TestCase):
         up = self.make(FakeNet(), FakeRunner())
         self.assertTrue(up.self_heal())
         self.assertFalse(up.self_heal())
+
+    def version_calls(self, runner):
+        return [os.path.basename(c[0]) for c in runner.calls if "--version" in c or "-version" in c]
+
+    def test_creating_the_updater_runs_no_tool(self):
+        # The engine is created before the window: a tool started there (yt-dlp.exe and gallery-dl.exe are
+        # one-file builds that unpack themselves first) delays the window by seconds.
+        self.fake_ffmpeg()
+        self.fake_deno()
+        for name, data in (("yt-dlp.exe", NEW_EXE), ("gallery-dl.exe", GDL_EXE)):
+            with open(self.paths.binary(name), "wb") as fh:
+                fh.write(data)
+        runner = FakeRunner()
+        up = self.make(FakeNet(), runner)
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(up.status()["stage"], "starting")
+        st = up.run()
+        self.assertEqual(st["components"]["yt-dlp"]["version"], "2026.10.18.1")
+        self.assertTrue(up.usable())
+
+    def test_creating_the_updater_does_not_search_the_path(self):
+        # A PATH of 60 folders took 40-95 ms to search for ffmpeg and ffprobe: the background pass does it.
+        with mock.patch("app.core.updater.shutil.which", return_value=None) as which:
+            up = Updater(self.paths, lambda: self.settings, self.statuses.append, net=FakeNet(online=False),
+                         runner=FakeRunner(), use_system_ffmpeg=True)
+            which.assert_not_called()
+            up.run()
+            self.assertTrue(which.called)
+
+    def test_an_unchanged_tool_is_not_run_again_for_its_version(self):
+        self.fake_ffmpeg()
+        self.fake_deno()
+        with open(self.paths.binary("yt-dlp.exe"), "wb") as fh:
+            fh.write(NEW_EXE)
+        first = FakeRunner()
+        self.make(FakeNet(), first).run()
+        self.assertEqual(sorted(set(self.version_calls(first))),
+                         ["deno.exe", "ffmpeg.exe", "gallery-dl.exe", "yt-dlp.exe"])
+
+        # the next launch: the versions read before are shown at once and no tool runs for them
+        second = FakeRunner()
+        up = self.make(FakeNet(), second)
+        self.assertEqual(up.status()["components"]["yt-dlp"]["version"], "2026.10.18.1")
+        self.assertEqual(up.status()["components"]["deno"], {"version": "2.9.7", "source": "bundled", "ok": True})
+        st = up.run()
+        self.assertEqual(st["stage"], "ready", st)
+        self.assertEqual(self.version_calls(second), [])
+        self.assertEqual(st["components"]["ffmpeg"]["version"], "9.0.2")
+        self.assertEqual(up.binaries()["yt-dlp"], self.paths.binary("yt-dlp.exe"))
+
+        # a replaced file is read again, the others are not
+        with open(self.paths.binary("yt-dlp.exe"), "wb") as fh:
+            fh.write(b"old build")
+        third = FakeRunner()
+        up = self.make(FakeNet(online=False), third)
+        self.assertIsNone(up.status()["components"]["yt-dlp"]["version"])
+        st = up.run()
+        self.assertEqual(st["components"]["yt-dlp"]["version"], "1.0")
+        self.assertEqual(sorted(set(self.version_calls(third))), ["yt-dlp.exe"])
+
+    def test_a_tool_that_fails_is_tried_again_next_time(self):
+        self.fake_ffmpeg()
+        with open(self.paths.binary("yt-dlp.exe"), "wb") as fh:
+            fh.write(NEW_EXE)
+
+        class BrokenRunner(FakeRunner):
+            def run(self, argv, **kw):
+                if "--version" in argv and os.path.basename(argv[0]) == "yt-dlp.exe":
+                    self.calls.append(argv)
+                    return ProcessResult(1, "", "boom")
+                return super().run(argv, **kw)
+
+        st = self.make(FakeNet(online=False), BrokenRunner()).run()
+        self.assertFalse(st["components"]["yt-dlp"]["ok"])
+        runner = FakeRunner()
+        st = self.make(FakeNet(online=False), runner).run()
+        self.assertEqual(st["components"]["yt-dlp"]["version"], "2026.10.18.1")
+        self.assertIn("yt-dlp.exe", self.version_calls(runner))
 
     def test_parsers(self):
         self.assertEqual(parse_sums("abc\n" + "A" * 64 + " *yt-dlp.exe\n"), {"yt-dlp.exe": "a" * 64})

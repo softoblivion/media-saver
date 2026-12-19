@@ -14,6 +14,11 @@ Components:
 
 All downloads go to `<name>.part`, are verified against the published SHA-256 and then replace the target.
 While a binary is being replaced the BinaryGate is held exclusively, so no job starts a subprocess.
+
+Versions: a tool is run for its version only when its file is new or changed since the version was last read
+(`detected` in versions.json: file id, size and modification time per path), since yt-dlp.exe and gallery-dl.exe are
+one-file builds that unpack themselves on every start (seconds each). Creating the Updater runs no tool and searches
+no PATH: it shows the recorded versions of the files in bin/, and the background pass reads the rest.
 """
 from __future__ import annotations
 
@@ -124,7 +129,10 @@ class Updater:
         self._thread: threading.Thread | None = None
         self._self_healed = False
         self._done_event = threading.Event()
+        self._recorded_only = False
         self._state = self._load_state()
+        detected = self._state.get("detected")
+        self._detected: dict[str, dict] = dict(detected) if isinstance(detected, dict) else {}
         self._bins: dict[str, str | None] = {"yt-dlp": None, "gallery-dl": None, "ffmpeg": None, "ffprobe": None,
                                              "deno": None}
         self._status: dict[str, Any] = {
@@ -137,7 +145,7 @@ class Updater:
             },
             "last_check": self._state.get("last_check"),
         }
-        self._detect_existing()
+        self._detect_existing(recorded_only=True)  # no tool runs here: the engine is created before the window
 
     # --- state ---------------------------------------------------------------------------------------
     def _load_state(self) -> dict:
@@ -184,26 +192,60 @@ class Updater:
             self._status["components"][name].update(fields)
 
     # --- detection -----------------------------------------------------------------------------------
-    def _version_of(self, exe: str, args: list[str]) -> str | None:
-        res = self.runner.run([exe, *args], timeout=30)
+    @staticmethod
+    def _file_key(path: str) -> list[int] | None:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return [st.st_ino, st.st_size, st.st_mtime_ns]
+
+    def _tool_version(self, exe: str, args: list[str], parse: Callable[[Any], str | None]) -> str | None:
+        """The tool's version: the recorded one while its file is unchanged, else read by running it (recorded when
+        it answers). With `_recorded_only` set nothing runs and an unrecorded file gives None."""
+        key = self._file_key(exe)
+        if key is None:
+            return None
+        name = os.path.normcase(os.path.abspath(exe))
+        with self._lock:
+            entry = self._detected.get(name)
+        if isinstance(entry, dict) and entry.get("key") == key and entry.get("version"):
+            return str(entry["version"])
+        if self._recorded_only:
+            return None
+        version = parse(self.runner.run([exe, *args], timeout=30))
+        if version:
+            with self._lock:
+                self._detected = {p: e for p, e in self._detected.items() if p != name and os.path.isfile(p)}
+                self._detected[name] = {"key": key, "version": version}
+                self._state["detected"] = dict(self._detected)
+            self._save_state()
+        return version
+
+    @staticmethod
+    def _first_line(res: Any) -> str | None:
         if res.returncode != 0:
             return None
         line = (res.stdout or res.stderr).strip().splitlines()
         return line[0].strip() if line else None
 
+    def _version_of(self, exe: str, args: list[str]) -> str | None:
+        return self._tool_version(exe, args, self._first_line)
+
     def _detect_ffmpeg(self) -> None:
         own_ff, own_fp = self.paths.binary("ffmpeg.exe"), self.paths.binary("ffprobe.exe")
         if os.path.isfile(own_ff) and os.path.isfile(own_fp):
             ff, fp, source = own_ff, own_fp, "bundled"
-        elif self.use_system_ffmpeg and shutil.which("ffmpeg") and shutil.which("ffprobe"):
+        elif (self.use_system_ffmpeg and not self._recorded_only
+              and shutil.which("ffmpeg") and shutil.which("ffprobe")):
             ff, fp, source = shutil.which("ffmpeg"), shutil.which("ffprobe"), "system"
         else:
             with self._lock:
                 self._bins["ffmpeg"] = self._bins["ffprobe"] = None
             self._component("ffmpeg", version=None, source=None, ok=False)
             return
-        res = self.runner.run([ff, "-hide_banner", "-version"], timeout=30)
-        version = parse_ffmpeg_version(res.stdout) if res.returncode == 0 else None
+        version = self._tool_version(ff, ["-hide_banner", "-version"],
+                                     lambda res: parse_ffmpeg_version(res.stdout) if res.returncode == 0 else None)
         with self._lock:
             self._bins["ffmpeg"], self._bins["ffprobe"] = (ff, fp) if version else (None, None)
         self._component("ffmpeg", version=version, source=source, ok=bool(version))
@@ -212,15 +254,15 @@ class Updater:
         own = self.paths.binary("deno.exe")
         if os.path.isfile(own):
             exe, source = own, "bundled"
-        elif self.use_system_ffmpeg and shutil.which("deno"):
+        elif self.use_system_ffmpeg and not self._recorded_only and shutil.which("deno"):
             exe, source = shutil.which("deno"), "system"
         else:
             with self._lock:
                 self._bins["deno"] = None
             self._component("deno", version=None, source=None, ok=False)
             return
-        res = self.runner.run([exe, "--version"], timeout=30)
-        version = parse_deno_version(res.stdout) if res.returncode == 0 else None
+        version = self._tool_version(exe, ["--version"],
+                                     lambda res: parse_deno_version(res.stdout) if res.returncode == 0 else None)
         with self._lock:
             self._bins["deno"] = exe if version else None
         self._component("deno", version=version, source=source, ok=bool(version))
@@ -240,7 +282,8 @@ class Updater:
             self._bins["gallery-dl"] = exe if version else None
         self._component("gallery-dl", version=version, ok=bool(version))
 
-    def _detect_existing(self) -> None:
+    def _detect_existing(self, recorded_only: bool = False) -> None:
+        self._recorded_only = recorded_only
         try:
             self._detect_ytdlp()
             self._detect_gallerydl()
@@ -248,6 +291,8 @@ class Updater:
             self._detect_deno()
         except Exception:  # noqa: BLE001
             log.exception("binary detection failed")
+        finally:
+            self._recorded_only = False
 
     # --- running -------------------------------------------------------------------------------------
     def start_background(self, force: bool = False) -> None:
