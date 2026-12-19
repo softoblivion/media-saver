@@ -6,6 +6,7 @@
 
 import { retint } from './background.js';
 import { gel } from './glass.js';
+import { escapeHtml } from './format.js';
 
 export const THEMES = [
   { name: 'dusk', label: 'Dusk', hue: '#2a5bd8', accent: '#ff7a59' },
@@ -60,7 +61,7 @@ export function derive({ hue, accent }) {
   };
 }
 
-/** The CSS of css/themes.css (run by the kit's tools/gen-themes.mjs). */
+/** The CSS of css/themes.css (printed by the kit's gallery with `?gen=1`). */
 export function themesCss() {
   const block = (sel, t) => `${sel} {\n${Object.entries(derive(t)).map(([k, v]) => `  ${k}: ${v};`).join('\n')}\n}`;
   return THEMES.map((t) => `/* ${t.label}: hue ${t.hue}, accent ${t.accent} */\n${block(`:root[data-theme="${t.name}"]`, t)}`).join('\n\n');
@@ -108,7 +109,7 @@ export function onTheme(fn) {
 export function mountThemeControl(host, { value = currentTheme(), label = 'Theme', hint = 'Background colour and accent of the window', onChange } = {}) {
   const row = document.createElement('div');
   row.className = 'set-row set-row-col';
-  row.innerHTML = `<div class="set-label"><span>${label}</span><small>${hint}</small></div><div class="theme-row" role="radiogroup" aria-label="${label}"></div>`;
+  row.innerHTML = `<div class="set-label"><span>${escapeHtml(label)}</span><small>${escapeHtml(hint)}</small></div><div class="theme-row" role="radiogroup" aria-label="${escapeHtml(label)}"></div>`;
   const group = row.querySelector('.theme-row');
   const chips = THEMES.map((t) => {
     const b = document.createElement('button');
@@ -127,11 +128,13 @@ export function mountThemeControl(host, { value = currentTheme(), label = 'Theme
     return b;
   });
   const set = (name) => {
-    chips.forEach((b) => {
+    // A name outside THEMES leaves the Tab stop on the first chip.
+    const none = !chips.some((b) => b.dataset.theme === name);
+    chips.forEach((b, i) => {
       const on = b.dataset.theme === name;
       b.setAttribute('aria-checked', String(on));
       b.classList.toggle('is-on', on);
-      b.tabIndex = on ? 0 : -1;
+      b.tabIndex = on || (none && i === 0) ? 0 : -1;
     });
   };
   group.addEventListener('keydown', (e) => {

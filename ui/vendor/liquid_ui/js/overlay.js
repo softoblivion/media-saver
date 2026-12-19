@@ -2,11 +2,52 @@
 // source"). The surface keeps its final size; a clip-path inset springs from the origin rect to the
 // full rect while the lensing strength ramps up (materialize) and the content fades in late.
 // Esc and clicks on the scrim close the top-most overlay; focus returns to the origin.
+// While a modal overlay (`aria-modal="true"`) is open, the page behind it (not the title bar) is
+// inert and Tab stays inside it.
 
 import { Spring, SPRINGS, clamp, lerp, reducedMotion } from './motion.js';
 import { Lens } from './glass.js';
 
 const stack = [];
+const inerted = new Set();   // elements this module made inert
+const FOCUSABLE = 'a[href], button, input, select, textarea, [tabindex]';
+
+const isModal = (ov) => ov.surface.getAttribute('aria-modal') === 'true';
+
+/**
+ * Make everything outside the top-most open modal overlay inert: every element beside the surface
+ * and its ancestors, except its scrim, the toast layer, the title bar (it sits above the scrim and
+ * keeps the window draggable, minimizable and closable) and the overlays open above it. Elements
+ * that were inert before stay as they were.
+ */
+function syncInert() {
+  for (const el of inerted) el.inert = false;
+  inerted.clear();
+  let at = -1;
+  for (let i = stack.length - 1; i >= 0; i--) {
+    if (isModal(stack[i])) {
+      at = i;
+      break;
+    }
+  }
+  if (at < 0) return;
+  const top = stack[at];
+  const live = stack.slice(at).flatMap((ov) => (ov.scrim ? [ov.surface, ov.scrim] : [ov.surface]));
+  for (let el = top.surface; el.parentElement && el !== document.body; el = el.parentElement) {
+    for (const sib of el.parentElement.children) {
+      if (sib === el || !(sib instanceof HTMLElement) || sib.inert) continue;
+      if (sib.matches('.toasts, #toasts, .titlebar, #titlebar') || live.some((x) => sib.contains(x))) continue;
+      sib.inert = true;
+      inerted.add(sib);
+    }
+  }
+}
+
+/** The controls Tab can reach inside `root`, in document order. */
+function tabbables(root) {
+  return Array.from(root.querySelectorAll(FOCUSABLE)).filter((el) =>
+    el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[inert]') && el.checkVisibility());
+}
 
 function rectOf(el) {
   const r = el.getBoundingClientRect();
@@ -55,13 +96,21 @@ export class Overlay {
     origin && origin.classList.add('is-source');
     this._render(this.p.value);
     stack.push(this);
+    syncInert();
     this.surface.classList.add('is-opening');
     this.p.to(1, SPRINGS.sheet);
     this.lens.animateStrength(1, SPRINGS.materialize);
     setTimeout(() => {
       if (!this.open) return;
-      const f = this.surface.querySelector('[autofocus], .ov-focus') || this.surface.querySelector('button, input, [tabindex]');
-      f && f.focus({ preventScroll: true });
+      // The first enabled [autofocus] / .ov-focus element, else the first enabled control, else the
+      // surface itself (script focus only).
+      let f = Array.from(this.surface.querySelectorAll('[autofocus], .ov-focus')).find((el) => !el.matches(':disabled'))
+        || tabbables(this.surface)[0];
+      if (!f) {
+        f = this.surface;
+        if (!f.hasAttribute('tabindex')) f.setAttribute('tabindex', '-1');
+      }
+      f.focus({ preventScroll: true });
     }, reducedMotion.matches ? 0 : 160);
   }
 
@@ -70,6 +119,7 @@ export class Overlay {
     this.open = false;
     const i = stack.indexOf(this);
     if (i >= 0) stack.splice(i, 1);
+    syncInert();
     if (this.scrim) this.scrim.classList.remove('is-on');
     this.surface.classList.remove('is-open');
     this.surface.classList.add('is-opening');
@@ -78,6 +128,29 @@ export class Overlay {
     this.lens.animateStrength(0, SPRINGS.sheetClose);
     this.opts.onClose && this.opts.onClose();
     if (this.returnFocus && this.returnFocus.isConnected) this.returnFocus.focus({ preventScroll: true });
+  }
+
+  /** Tear the overlay down at once: its lens (filter and observer entry), its scrim, its place in
+   *  the stack and the inert page. The surface stays in the document, hidden. */
+  destroy() {
+    const hadFocus = this.open && this.surface.contains(document.activeElement);
+    this.open = false;
+    const i = stack.indexOf(this);
+    if (i >= 0) stack.splice(i, 1);
+    syncInert();
+    this.p.onUpdate = null;
+    this.p.onRest = null;
+    this.p.set(0);
+    this.lens.destroy();
+    if (this.scrim) this.scrim.remove();
+    this.scrim = null;
+    const s = this.surface;
+    s.hidden = true;
+    s.classList.remove('is-open', 'is-opening');
+    s.style.clipPath = '';
+    s.style.scale = '';
+    if (this.origin) this.origin.classList.remove('is-source');
+    if (hadFocus && this.returnFocus && this.returnFocus.isConnected) this.returnFocus.focus({ preventScroll: true });
   }
 
   _render(p) {
@@ -131,6 +204,31 @@ addEventListener('keydown', (e) => {
       e.preventDefault();
       top.close();
     }
+  }
+});
+
+// Tab and Shift+Tab wrap inside the top-most overlay when it is modal.
+addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab') return;
+  const top = topOverlay();
+  if (!top || !isModal(top)) return;
+  const items = tabbables(top.surface);
+  const a = document.activeElement;
+  if (!items.length) {
+    e.preventDefault();
+    return;
+  }
+  const first = items[0];
+  const last = items[items.length - 1];
+  if (!top.surface.contains(a)) {
+    e.preventDefault();
+    (e.shiftKey ? last : first).focus();
+  } else if (e.shiftKey && (a === first || a === top.surface)) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && a === last) {
+    e.preventDefault();
+    first.focus();
   }
 });
 

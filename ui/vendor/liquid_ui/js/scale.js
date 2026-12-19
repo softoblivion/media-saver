@@ -5,6 +5,7 @@
 // logical layout stays fixed. The control only renders and reports; it scales nothing itself.
 
 import { Segmented } from './controls.js';
+import { escapeHtml } from './format.js';
 
 export const SCALE_STEPS = [100, 125, 150, 175, 200];
 export const DEFAULT_SCALE = 100;
@@ -26,7 +27,7 @@ export function mountScaleControl(host, { value = DEFAULT_SCALE, onChange, label
   const row = document.createElement('div');
   row.className = 'set-row';
   row.dataset.row = 'ui_scale';
-  row.innerHTML = `<div class="set-label"><span>${label}</span><small>${hint}</small></div><div class="set-ctl"></div>`;
+  row.innerHTML = `<div class="set-label"><span>${escapeHtml(label)}</span><small>${escapeHtml(hint)}</small></div><div class="set-ctl"></div>`;
   const control = new Segmented({
     label,
     cls: 'seg-p seg-scale',

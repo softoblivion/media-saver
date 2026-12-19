@@ -25,9 +25,11 @@ export function toast(level, text, opts = {}) {
   level = ICONS[level] ? level : 'info';
   for (const t of root.children) {
     if (t.dataset.text === text && !t.classList.contains('is-leaving')) {
+      // A repeat: pulse the toast on screen, take the new action, re-arm with the toast's own duration.
       t.__gel && t.__gel.pulse();
+      if (opts.action) setAction(t, opts.action);
       clearTimeout(t.__timer);
-      if (!t.__sticky) t.__timer = setTimeout(() => dismiss(t), opts.ms || 3800);
+      if (!t.__sticky) t.__timer = setTimeout(() => dismiss(t), opts.ms || t.__ms);
       return t;
     }
   }
@@ -35,20 +37,17 @@ export function toast(level, text, opts = {}) {
   el.className = `toast toast-${level}`;
   el.dataset.text = text;
   el.setAttribute('role', level === 'error' ? 'alert' : 'status');
+  el.tabIndex = 0;
   el.innerHTML = `<span class="toast-ic">${icon(ICONS[level])}</span><span class="toast-text">${escapeHtml(text)}</span>`;
-  if (opts.action) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.className = 'toast-action';
-    b.textContent = opts.action.label;
-    b.addEventListener('click', (e) => {
-      e.stopPropagation();
-      opts.action.run();
-      dismiss(el);
-    });
-    el.appendChild(b);
-  }
+  if (opts.action) setAction(el, opts.action);
   el.addEventListener('click', () => dismiss(el));
+  // Keyboard: Escape or Delete dismisses the toast, like a click.
+  el.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' && e.key !== 'Delete') return;
+    e.preventDefault();
+    e.stopPropagation();
+    dismiss(el);
+  });
   const live = Array.from(root.children).filter((t) => !t.classList.contains('is-leaving'));
   if (live.length >= MAX) dismiss(live.filter((t) => !t.__sticky).pop() || live[live.length - 1]);
   flip(() => root.prepend(el));
@@ -61,8 +60,25 @@ export function toast(level, text, opts = {}) {
     { transform: 'translateY(0) scale(1)', opacity: 1 },
   ], SPRINGS.bouncy);
   el.__sticky = !!opts.sticky;
-  if (!opts.sticky) el.__timer = setTimeout(() => dismiss(el), opts.ms || (level === 'error' ? 6000 : 3800));
+  el.__ms = level === 'error' ? 6000 : 3800;
+  if (!opts.sticky) el.__timer = setTimeout(() => dismiss(el), opts.ms || el.__ms);
   return el;
+}
+
+/** Put the action button on a toast, replacing the one it has. */
+function setAction(el, action) {
+  const old = el.querySelector(':scope > .toast-action');
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'toast-action';
+  b.textContent = action.label;
+  b.addEventListener('click', (e) => {
+    e.stopPropagation();
+    action.run();
+    dismiss(el);
+  });
+  if (old) old.replaceWith(b);
+  else el.appendChild(b);
 }
 
 export function dismiss(el) {

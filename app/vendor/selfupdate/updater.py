@@ -215,7 +215,7 @@ def _net_message(exc: BaseException) -> str:
 # =====================================================================================================
 
 class SelfUpdater:
-    OLD_EXE_RETRY_SECONDS = 10.0     # how long startup() keeps trying to delete a locked `<exe>.old`
+    OLD_EXE_RETRY_SECONDS = 10.0     # how long startup() keeps trying to delete a locked `<exe>.old` or download
     OLD_EXE_RETRY_INTERVAL = 0.5
 
     def __init__(self, config: UpdateConfig, *, spawn: SpawnFn | None = None,
@@ -237,7 +237,7 @@ class SelfUpdater:
         self._running: str | None = None
         self._release: dict[str, Any] | None = None   # facts about the newer release found by the last check
         self._expected_sha: str | None = None         # SHA-256 of the verified file in updates/
-        self._old_exe_thread: threading.Thread | None = None
+        self._cleanup_thread: threading.Thread | None = None
         self._status: dict[str, Any] = {
             "stage": "idle", "current": config.version, "latest": None, "notes": None, "size": None,
             "published_at": None, "progress": None, "message": MSG_IDLE, "checked_at": None, "can_apply": False,
@@ -278,8 +278,19 @@ class SelfUpdater:
         os.makedirs(self.config.updates_dir, exist_ok=True)
         return self.config.updates_dir
 
-    def _final_path(self, version: str) -> str:
-        return os.path.join(self._updates_dir(), self.config.download_name(version))
+    def _download_path(self, version: str) -> str:
+        return os.path.join(self.config.updates_dir, self.config.download_name(version))
+
+    def _downloads(self) -> list[tuple[str, tuple[int, ...], bool]]:
+        """(path, version, is_part) of every `<stem>-<version><ext>` and `.part` in the updates folder."""
+        pattern = re.compile(rf"^{re.escape(self.config.asset_stem)}-(.+?){re.escape(self.config.asset_ext)}(\.part)?$")
+        found = []
+        for name in os.listdir(self.config.updates_dir):
+            m = pattern.match(name)
+            version = parse_version(m.group(1)) if m else None
+            if m and version is not None:
+                found.append((os.path.join(self.config.updates_dir, name), version, m.group(2) is not None))
+        return found
 
     # --- startup cleanup -----------------------------------------------------------------------------
     def startup(self) -> None:
@@ -290,68 +301,97 @@ class SelfUpdater:
             self.log.exception("self-update startup failed")
 
     def _startup(self) -> None:
-        if self.exe_path:
-            self._delete_old_exe(self.exe_path + ".old")
-        updates = self._updates_dir()
-        marker = os.path.join(updates, MARKER_NAME)
-        if os.path.exists(marker):
-            version = None
-            try:
-                with open(marker, "r", encoding="utf-8") as fh:
-                    version = (json.load(fh) or {}).get("version")
-            except (OSError, ValueError, AttributeError):
-                pass
-            if version == self.current_version:
-                self._toast("success", self.msg.updated(version))
-            else:
-                self.log.warning("update to %s did not apply (running %s)", version, self.current_version)
-            self._remove(marker)
-        for name in self.config.legacy_files:
-            self._remove(os.path.join(updates, name))
-        current = parse_version(self.current_version)
-        pattern = re.compile(rf"^{re.escape(self.config.asset_stem)}-(.+?){re.escape(self.config.asset_ext)}(\.part)?$")
-        for name in os.listdir(updates):
-            m = pattern.match(name)
-            if not m:
-                continue
-            version = parse_version(m.group(1))
-            if version is not None and current is not None and not is_newer(version, current):
-                self._remove(os.path.join(updates, name))
-
-    def _delete_old_exe(self, old: str) -> None:
-        """Delete `<exe>.old` now, or retry in a daemon thread while the previous process still holds it.
-
-        Right after the swap the previous exe can stay locked for some seconds (the exiting process, an antivirus
-        scan). A file still locked after OLD_EXE_RETRY_SECONDS is left for the next launch.
-        """
-        if not os.path.exists(old):
-            return
+        locked: list[str] = []
         try:
-            os.remove(old)
-            self.log.info("deleted %s", old)
+            if self.exe_path:
+                self._delete_now(self.exe_path + ".old", locked)
+            updates = self._updates_dir()
+            marker = os.path.join(updates, MARKER_NAME)
+            if os.path.exists(marker):
+                version = None
+                try:
+                    with open(marker, "r", encoding="utf-8") as fh:
+                        version = (json.load(fh) or {}).get("version")
+                except (OSError, ValueError, AttributeError):
+                    pass
+                if version == self.current_version:
+                    self._toast("success", self.msg.updated(version))
+                else:
+                    self.log.warning("update to %s did not apply (running %s)", version, self.current_version)
+                self._remove(marker)
+            for name in self.config.legacy_files:
+                self._remove(os.path.join(updates, name))
+            for path in self._stale_downloads():
+                self._delete_now(path, locked)
+        finally:
+            if locked:
+                self._cleanup_thread = threading.Thread(target=self._retry_delete, args=(locked,),
+                                                        name="selfupdate-cleanup", daemon=True)
+                self._cleanup_thread.start()
+
+    def _stale_downloads(self) -> list[str]:
+        """Downloads that startup() removes: every one not newer than the running version (the copy that did the
+        swap included) and every one older than the newest complete download, so the folder keeps one version."""
+        current = parse_version(self.current_version)
+        found = self._downloads()
+        newest = None
+        for _, version, is_part in found:
+            if is_part or (current is not None and not is_newer(version, current)):
+                continue
+            if newest is None or is_newer(version, newest):
+                newest = version
+        return [path for path, version, _ in found
+                if (current is not None and not is_newer(version, current))
+                or (newest is not None and is_newer(newest, version))]
+
+    def _delete_now(self, path: str, locked: list[str]) -> None:
+        """Delete a file left by the previous version, or add it to `locked` when it is still held."""
+        try:
+            os.remove(path)
+        except FileNotFoundError:
             return
         except OSError:
-            pass
-        self._old_exe_thread = threading.Thread(target=self._retry_delete_old_exe, args=(old,),
-                                                name="selfupdate-old-exe", daemon=True)
-        self._old_exe_thread.start()
+            locked.append(path)
+            return
+        self.log.info("deleted %s", path)
 
-    def _retry_delete_old_exe(self, old: str) -> None:
+    def _retry_delete(self, paths: list[str]) -> None:
+        """Retry deleting files that the previous process tree still holds, in a daemon thread.
+
+        Right after the swap `<exe>.old` and the download that did the swap can stay locked for some seconds (the
+        exiting processes, an antivirus scan). Each outcome is logged once; a file still locked after
+        OLD_EXE_RETRY_SECONDS is left for the next launch.
+        """
         start = time.monotonic()
         deadline = start + self.OLD_EXE_RETRY_SECONDS
-        while True:
+        pending = list(paths)
+        while pending:
             time.sleep(self.OLD_EXE_RETRY_INTERVAL)
-            try:
-                os.remove(old)
-            except FileNotFoundError:
-                return
-            except OSError as exc:
-                if time.monotonic() >= deadline:
-                    self.log.info("cannot delete %s yet (%s), left for the next launch", old, exc)
-                    return
-                continue
-            self.log.info("deleted %s after %.1f s", old, time.monotonic() - start)
+            expired = time.monotonic() >= deadline
+            for path in list(pending):
+                try:
+                    os.remove(path)
+                except FileNotFoundError:
+                    pending.remove(path)
+                except OSError as exc:
+                    if expired:
+                        self.log.info("cannot delete %s yet (%s), left for the next launch", path, exc)
+                        pending.remove(path)
+                else:
+                    self.log.info("deleted %s after %.1f s", path, time.monotonic() - start)
+                    pending.remove(path)
+
+    def _remove_older_downloads(self, version: str) -> None:
+        """After a verified download: remove every older download, so the folder keeps one version."""
+        keep = parse_version(version)
+        if keep is None:
             return
+        try:
+            for path, found, _ in self._downloads():
+                if is_newer(keep, found):
+                    self._remove(path)
+        except OSError as exc:
+            self.log.warning("cannot clean up older downloads: %s", exc)
 
     def _toast(self, level: str, text: str) -> None:
         if self.on_toast is None:
@@ -424,7 +464,10 @@ class SelfUpdater:
         if latest_t is None:
             raise _Fail(MSG_BAD_VERSION)
         now = time.time()
-        if current_t is not None and not is_newer(latest_t, current_t):
+        if current_t is None:
+            self.log.warning("the running version %r is not a version number, so no release is offered "
+                             "(it could be a downgrade)", self.current_version)
+        if current_t is None or not is_newer(latest_t, current_t):
             self._set(stage="up_to_date", latest=release["version"], notes=release["notes"], size=None,
                       published_at=release["published_at"], progress=None, message=self.msg.up_to_date,
                       checked_at=now, can_apply=False)
@@ -557,7 +600,7 @@ class SelfUpdater:
 
     def _verify_existing(self, info: dict[str, Any]) -> bool:
         """True when updates/<stem>-<latest><ext> is already there and matches the release (size + SHA-256)."""
-        path = self._final_path(info["version"])
+        path = self._download_path(info["version"])
         if not os.path.isfile(path):
             return False
         try:
@@ -596,10 +639,14 @@ class SelfUpdater:
         if info is None:
             raise _Fail(MSG_CHECK_FIRST)
         version = info["version"]
-        final = self._final_path(version)
+        final = self._download_path(version)
         part = final + ".part"
         try:
             expected = self._expected_checksum(info)
+            try:
+                self._updates_dir()
+            except OSError as exc:
+                raise _Fail(MSG_SAVE_FAILED) from exc
             last_pct = [-1]
 
             def on_progress(done: int, total: int | None) -> None:
@@ -638,25 +685,36 @@ class SelfUpdater:
             self._remove(part)
             raise
         self._expected_sha = expected
+        self._remove_older_downloads(version)
         self._set(stage="ready", progress=None, message=self.msg.ready(version, self.exe_path is not None),
                   can_apply=self.exe_path is not None)
 
     # --- apply ---------------------------------------------------------------------------------------
     def apply(self, launch: bool = True) -> bool:
-        """Write the marker and start the downloaded exe in apply mode. True when the app must exit now."""
+        """Write the marker and start the downloaded exe in apply mode. True when the app must exit now.
+
+        Holds the one operation slot until it returns, so no check or download starts in between; blocks for one
+        SHA-256 pass over the download. While a check or download runs it returns False and changes nothing.
+        """
+        if not self._begin("apply"):
+            return False
+        try:
+            return self._apply(launch)
+        finally:
+            self._end()
+
+    def _apply(self, launch: bool) -> bool:
         with self._lock:
             stage = self._status["stage"]
             info = self._release
             expected = self._expected_sha
-        if stage in ("checking", "downloading"):
-            return False
         if stage != "ready" or info is None or not expected:
             self._fail(MSG_NOT_READY)
             return False
         if not self.exe_path:
             self._fail(self.msg.packaged_only)
             return False
-        new_file = self._final_path(info["version"])
+        new_file = self._download_path(info["version"])
         if not os.path.isfile(new_file):
             self._fail(MSG_FILE_MISSING)
             return False

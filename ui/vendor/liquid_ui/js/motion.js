@@ -331,8 +331,11 @@ export function fadeOut(el) {
       { opacity: 0, transform: 'translateY(4px) scale(0.96)' },
     ], SPRINGS.sheetClose, { fill: 'none' });
     whenDone(a, () => {
-      el.hidden = true;
-      el.classList.remove('is-closing');
+      // A cancelled fade (the surface was shown again meanwhile) leaves it as it is.
+      if (a.playState !== 'idle') {
+        el.hidden = true;
+        el.classList.remove('is-closing');
+      }
       resolve();
     });
   });

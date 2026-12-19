@@ -84,10 +84,13 @@ export function mountUpdateControl({ pill, popoverHost, sheetHost, call, on, opt
   let sheetPending = false; // the sheet opens in a moment (status known at mount): no toast meanwhile
   let installArmed = null;  // version whose Install was clicked: restart as soon as it is ready
   let mounted = false;
+  let destroyed = false;
+  let eventSeq = 0;           // `update` events received; a call result older than an event is dropped
   const blocks = new Set();   // mounted settings blocks
 
   // ---- sheet ------------------------------------------------------------------------------------
   let sheetEl = sheetHost;
+  const ownSheet = !sheetEl;
   if (!sheetEl) {
     sheetEl = document.createElement('div');
     document.body.append(sheetEl);
@@ -135,7 +138,7 @@ export function mountUpdateControl({ pill, popoverHost, sheetHost, call, on, opt
     },
   });
   gel(pill);
-  pill.addEventListener('click', async () => {
+  const onPill = async () => {
     if (overlay.open) return overlay.close();
     if (sheet.open) return sheet.close();
     if (newerKnown()) return openSheet();
@@ -146,9 +149,14 @@ export function mountUpdateControl({ pill, popoverHost, sheetHost, call, on, opt
     } catch {
       /* the last known status stays */
     }
-  });
+  };
+  pill.addEventListener('click', onPill);
   popoverHost.addEventListener('click', onPopClick);
-  on('update', render);
+  const onUpdate = (s) => {
+    eventSeq += 1;
+    render(s);
+  };
+  const off = on('update', onUpdate);
 
   if (!settings) {
     Promise.resolve()
@@ -160,12 +168,16 @@ export function mountUpdateControl({ pill, popoverHost, sheetHost, call, on, opt
   mounted = true;
 
   // ---- actions --------------------------------------------------------------------------------
+  // A call's result is rendered only if no `update` event arrived after the call started: an event
+  // is never rolled back by an older result that resolves later.
   function check() {
-    return call('check_updates').then((s) => s && render(s)).catch((err) => toast('error', err.message));
+    const at = eventSeq;
+    return call('check_updates').then((s) => s && at === eventSeq && render(s)).catch((err) => toast('error', err.message));
   }
 
   function download() {
-    return call('download_update').then((s) => s && render(s)).catch((err) => toast('error', err.message));
+    const at = eventSeq;
+    return call('download_update').then((s) => s && at === eventSeq && render(s)).catch((err) => toast('error', err.message));
   }
 
   function restart() {
@@ -191,7 +203,7 @@ export function mountUpdateControl({ pill, popoverHost, sheetHost, call, on, opt
 
   /** Open the update sheet (from the pill, a toast or the app). */
   function openSheet() {
-    if (!newerKnown()) return;
+    if (destroyed || !newerKnown()) return;
     if (overlay.open) overlay.close();
     renderSheet(true);
     if (!sheet.open) sheet.show(pill);
@@ -202,9 +214,15 @@ export function mountUpdateControl({ pill, popoverHost, sheetHost, call, on, opt
     return download();
   }
 
-  /** One line of status, shared by the popover and the settings rows. */
+  /** The generic sentence of a failed step. */
+  function failedLine() {
+    return lastBusy === 'downloading' ? 'The download did not finish' : 'Could not check for updates';
+  }
+
+  /** One line of status, shared by the popover and the settings rows. In the error stage the
+   *  popover's sub-line takes failedLine() instead, since its box shows the message. */
   function statusLine(s = u) {
-    if (s.stage === 'error') return s.message || (lastBusy === 'downloading' ? 'The download did not finish' : 'Could not check for updates');
+    if (s.stage === 'error') return s.message || failedLine();
     const d = {
       idle: 'Updates come from GitHub Releases',
       checking: 'Checking for updates…',
@@ -218,16 +236,19 @@ export function mountUpdateControl({ pill, popoverHost, sheetHost, call, on, opt
 
   // ---- status -----------------------------------------------------------------------------------
   function render(next) {
-    if (!next) return;
+    if (!next || destroyed) return;
     const prev = u;
     u = { ...IDLE, ...next };
     if (u.stage === 'checking' || u.stage === 'downloading') lastBusy = u.stage;
     renderPill();
     // Install was clicked and the file is verified: restart now (the restart warning still applies).
+    // When the app cannot apply the update, disarm and show the ready state with the action disabled.
     if (u.stage === 'ready' && u.latest && installArmed === u.latest) {
       installArmed = null;
-      readyToasted = u.latest; // no toast for a restart the user asked for
-      restart();
+      if (u.can_apply) {
+        readyToasted = u.latest; // no toast for a restart the user asked for
+        restart();
+      }
     }
     maybeAutoOpen();
     // The sticky toast covers a background download that finishes while the sheet is closed.
@@ -409,7 +430,7 @@ export function mountUpdateControl({ pill, popoverHost, sheetHost, call, on, opt
     content.innerHTML = `
       <div class="pop-head">
         <div class="pop-title">${escapeHtml(product)}</div>
-        <div class="pop-sub">${escapeHtml(statusLine())}</div>
+        <div class="pop-sub">${escapeHtml(u.stage === 'error' ? failedLine() : statusLine())}</div>
         ${auto ? `<div class="pop-auto">${icon('down')}<span>New versions download in the background</span></div>` : ''}
       </div>
       ${progress}
@@ -569,6 +590,20 @@ export function mountUpdateControl({ pill, popoverHost, sheetHost, call, on, opt
     pillLens,
     overlay,
     sheet,
+    /** Tear the control down: its overlays, the pill lens and its listeners. Settings blocks from
+     *  mountSettings() are destroyed with the app's settings sheet. */
+    destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      if (typeof off === 'function') off();
+      pill.removeEventListener('click', onPill);
+      popoverHost.removeEventListener('click', onPopClick);
+      sheetEl.removeEventListener('click', onPopClick);
+      overlay.destroy();
+      sheet.destroy();
+      pillLens.destroy();
+      if (ownSheet) sheetEl.remove();
+    },
   };
 }
 

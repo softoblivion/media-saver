@@ -190,6 +190,21 @@ class UpdaterTest(unittest.TestCase):
         self.assertFalse(st["components"]["deno"]["ok"])  # not installed, still usable without it
         self.assertIsNone(up.binaries()["deno"])
 
+    def test_a_disk_error_while_downloading_is_not_reported_as_offline(self):
+        # selfupdate 0.5.1: Net.download raises the disk error itself (OSError), no longer OfflineError.
+        self.fake_ffmpeg()
+
+        class FullDiskNet(FakeNet):
+            def download(self, url, dest, on_progress=None):
+                self.downloads.append(url)
+                raise OSError(28, "No space left on device")
+
+        net = FullDiskNet()
+        st = self.make(net, FakeRunner()).run()
+        self.assertEqual(st["stage"], "error")
+        self.assertEqual(st["message"], "Could not install yt-dlp. Click “Update engine”")
+        self.assertFalse(os.path.exists(self.paths.binary("yt-dlp.exe") + ".part"))
+
     def test_deno_up_to_date_is_not_downloaded(self):
         self.fake_ffmpeg()
         self.fake_deno()

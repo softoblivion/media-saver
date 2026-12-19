@@ -213,10 +213,12 @@ export class Segmented {
   }
 
   _sync() {
-    this.opts.forEach((b) => {
+    // A value outside the options leaves the Tab stop on the first option.
+    const none = !this.opts.some((b) => b.dataset.v === this.value);
+    this.opts.forEach((b, i) => {
       const on = b.dataset.v === this.value;
       b.setAttribute('aria-checked', String(on));
-      b.tabIndex = on && !this.disabled ? 0 : -1;
+      b.tabIndex = (on || (none && i === 0)) && !this.disabled ? 0 : -1;
       b.classList.toggle('is-on', on);
     });
   }
@@ -360,7 +362,15 @@ export class Stepper {
     const focused = this.btns.find((b) => b === document.activeElement);
     minus.disabled = this.value <= this.min;
     plus.disabled = this.value >= this.max;
-    if (focused && focused.disabled) (focused === minus ? plus : minus).focus();
+    if (focused && focused.disabled) {
+      // Focus never goes to a disabled button: the other one, else the stepper itself.
+      const other = focused === minus ? plus : minus;
+      if (!other.disabled) other.focus();
+      else {
+        if (!this.el.hasAttribute('tabindex')) this.el.tabIndex = -1;
+        this.el.focus();
+      }
+    }
   }
 
   set(v, user = false) {
@@ -419,7 +429,7 @@ export class Select {
     this.onChange = onChange;
     const el = (this.el = document.createElement('div'));
     el.className = `select${up ? ' is-up' : ''}`;
-    el.innerHTML = `<button type="button" class="select-btn" aria-haspopup="listbox" aria-label="${escapeHtml(label)}"><span class="select-label"></span>${icon('chevronDown')}</button>
+    el.innerHTML = `<button type="button" class="select-btn" aria-haspopup="listbox" aria-expanded="false" aria-label="${escapeHtml(label)}"><span class="select-label"></span>${icon('chevronDown')}</button>
       <div class="select-menu glass-lite" role="listbox" hidden>${options.map((o) => `<button type="button" role="option" class="select-opt" data-v="${escapeHtml(o.value)}">${icon('check', 'select-check')}<span>${escapeHtml(o.label)}</span></button>`).join('')}</div>`;
     this.btn = el.querySelector('.select-btn');
     this.menu = el.querySelector('.select-menu');
@@ -445,7 +455,8 @@ export class Select {
   }
 
   openMenu() {
-    if (!this.menu.hidden) return;
+    // Open, or fading out: a click during the fade cancels it and opens the menu again.
+    if (!this.menu.hidden && !this.menu.classList.contains('is-closing')) return;
     this.menu.getAnimations().forEach((a) => a.cancel());
     this.menu.classList.remove('is-closing');
     fadeIn(this.menu);
@@ -494,6 +505,20 @@ export class Slider {
     el.innerHTML = `<input type="range" class="slider-in" min="${min}" max="${max}" step="${step}" aria-label="${escapeHtml(label)}"><output class="slider-val tnum"></output>`;
     this.input = el.querySelector('input');
     this.out = el.querySelector('output');
+    // While the thumb is dragged, set() leaves it alone (a status update must not move it under
+    // the pointer).
+    this._dragging = false;
+    const release = () => {
+      this._dragging = false;
+      removeEventListener('pointerup', release);
+      removeEventListener('pointercancel', release);
+    };
+    this.input.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      this._dragging = true;
+      addEventListener('pointerup', release);
+      addEventListener('pointercancel', release);
+    });
     this.input.addEventListener('input', () => this._paint(Number(this.input.value)));
     this.input.addEventListener('change', () => this.onChange && this.onChange(Number(this.input.value)));
     this.set(value);

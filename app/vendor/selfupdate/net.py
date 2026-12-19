@@ -16,6 +16,23 @@ class OfflineError(Exception):
     """The network is unreachable (or the host refuses us: GitHub 403/429)."""
 
 
+class _LocalFileError(Exception):
+    """Carries an OSError of the local file inside a download past the network retries."""
+
+    def __init__(self, error: OSError) -> None:
+        super().__init__(error)
+        self.error = error
+
+
+def _local(fn, *args):
+    """Run a local file operation; its OSError is a local failure (disk full, folder not writable), not a network
+    one."""
+    try:
+        return fn(*args)
+    except OSError as exc:
+        raise _LocalFileError(exc) from exc
+
+
 def network_available() -> bool:
     """False only when Windows reports no network connection at all (WinINet `InternetGetConnectedState`).
 
@@ -47,6 +64,8 @@ class Net:
         for attempt in range(self.retries):
             try:
                 return fn()
+            except _LocalFileError as exc:
+                raise exc.error from None
             except urllib.error.HTTPError as exc:
                 if exc.code in (403, 429):
                     raise OfflineError(f"{url}: HTTP {exc.code}") from exc
@@ -78,25 +97,33 @@ class Net:
             return False
 
     def download(self, url: str, dest: str, on_progress: Callable[[int, int | None], None] | None = None) -> str:
-        """Stream to dest (normally a .part path); returns its SHA-256 hex."""
+        """Stream to dest (normally a .part path); returns its SHA-256 hex.
+
+        Network failures are retried and end in OfflineError; an OSError of opening or writing dest (disk full,
+        folder not writable) is raised as it is at once, without a retry.
+        """
         def go():
             sha = hashlib.sha256()
-            with self._open(url) as resp, open(dest, "wb") as fh:
+            with self._open(url) as resp:
                 total = resp.headers.get("Content-Length")
                 total_i = int(total) if total and total.isdigit() else None
-                done = 0
-                last = 0.0
-                while True:
-                    chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-                    sha.update(chunk)
-                    done += len(chunk)
-                    now = time.monotonic()
-                    if on_progress and now - last > 0.2:
-                        last = now
-                        on_progress(done, total_i)
+                fh = _local(open, dest, "wb")
+                try:
+                    done = 0
+                    last = 0.0
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        _local(fh.write, chunk)
+                        sha.update(chunk)
+                        done += len(chunk)
+                        now = time.monotonic()
+                        if on_progress and now - last > 0.2:
+                            last = now
+                            on_progress(done, total_i)
+                finally:
+                    _local(fh.close)
                 if total_i is not None and done < total_i:
                     raise ConnectionError(f"short read {done}/{total_i}")
             if on_progress:

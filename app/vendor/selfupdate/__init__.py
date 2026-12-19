@@ -20,7 +20,7 @@ from .net import Net, OfflineError, ReleaseNet, network_available
 from .schedule import CHECK_JITTER, CHECK_PERIOD, ERROR_BACKOFF_MAX, UpdateScheduler
 from .updater import Messages, SelfUpdater, UpdateConfig, UpdateStatus, is_newer, parse_version
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 __all__ = [
     "APPLY_FLAG", "CHECK_JITTER", "CHECK_PERIOD", "ERROR_BACKOFF_MAX", "NO_LAUNCH_FLAG", "Messages", "Net",
