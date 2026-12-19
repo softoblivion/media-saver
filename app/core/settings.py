@@ -3,7 +3,8 @@
 Validation errors are ValueError with an English message (the bridge passes it to the UI as is).
 Loading never fails: a missing or broken file gives defaults, bad values fall back per key, unknown keys
 are dropped (2.4.x - 2.6.x files carry `update_check_interval`, 3.3.1 files `skipped_major`), and
-quality values of versions before the four-step ladder are mapped (`load_quality`).
+quality values of versions before the four-step ladder are mapped (`load_quality`). The store keeps a file it
+cannot read beside it (`settings.json.bad`, then `.bad-2`, ...) before its first save writes the defaults.
 """
 from __future__ import annotations
 
@@ -36,7 +37,11 @@ QUALITY_KEYS = {"instagram": "quality_instagram", "youtube": "quality_youtube", 
 FORMATS = ("mp4", "mp3")
 CHANNELS = ("nightly", "stable")
 AUTH_MODES = ("auto", "always", "never")
-BROWSERS = ("", "firefox", "edge", "chrome", "brave", "opera")
+# Browsers whose cookies yt-dlp reads. Chromium browsers on Windows (Edge, Chrome, Brave, Opera) lock their cookie
+# database while they run and encrypt it so that no other program can read it (yt-dlp issues 7271, 10927); a
+# stored name of theirs (versions before 3.5.0 offered them) loads as "" (none).
+BROWSERS = ("", "firefox")
+RETIRED_BROWSERS = ("edge", "chrome", "brave", "opera")
 THEMES = ("dusk", "nova", "frost", "bloom")  # the UI kit's palettes; the UI applies the confirmed value
 DEFAULT_THEME = "dusk"
 SCALE_STEPS = (100, 125, 150, 175, 200)   # the Scale setting of the UI kit (BRIDGE_API Settings.ui_scale)
@@ -228,22 +233,51 @@ def load_quality(value: Any) -> str:
     return LEGACY_QUALITY_FALLBACK
 
 
-def load(path: str) -> dict[str, Any]:
-    """Defaults merged with the valid values of the file; never raises."""
+def _keep_aside(path: str, reason: str) -> None:
+    """Move an unreadable settings file to a name that says so (settings.json.bad, then .bad-2, ...), never over an
+    earlier copy, so the next save cannot destroy what the user had in it."""
+    dest = path + ".bad"
+    n = 1
+    while os.path.exists(dest):
+        n += 1
+        dest = f"{path}.bad-{n}"
+    try:
+        os.replace(path, dest)
+    except OSError as exc:
+        log.error("settings file %s unreadable (%s) and not moved aside (%s)", path, reason, exc)
+        return
+    log.warning("settings file %s unreadable (%s); kept as %s, using defaults", path, reason,
+                os.path.basename(dest))
+
+
+def load(path: str, keep_unreadable: bool = False) -> dict[str, Any]:
+    """Defaults merged with the valid values of the file; never raises. `keep_unreadable`: a file that holds no
+    JSON object is moved aside (`_keep_aside`); a file that cannot be opened stays where it is."""
     result = defaults()
     try:
         with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
     except FileNotFoundError:
         return result
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
         log.warning("settings file %s unreadable (%s); using defaults", path, exc)
         return result
+    except ValueError as exc:
+        if keep_unreadable:
+            _keep_aside(path, str(exc))
+        else:
+            log.warning("settings file %s unreadable (%s); using defaults", path, exc)
+        return result
     if not isinstance(data, dict):
-        log.warning("settings file %s is not an object; using defaults", path)
+        if keep_unreadable:
+            _keep_aside(path, "not an object")
+        else:
+            log.warning("settings file %s is not an object; using defaults", path)
         return result
     for key in KEYS:
-        if key in data and key in QUALITY_KEYS.values():
+        if key == "browser_cookies" and data.get(key) in RETIRED_BROWSERS:
+            log.info("settings key %r: stored browser %r can no longer be read; loads as none", key, data[key])
+        elif key in data and key in QUALITY_KEYS.values():
             result[key] = load_quality(data[key])
             if result[key] != data[key]:
                 log.info("settings key %r: stored value %r loads as %r", key, data[key], result[key])
@@ -265,7 +299,7 @@ class SettingsStore:
     def __init__(self, path: str) -> None:
         self.path = path
         self._lock = threading.Lock()
-        self._data = load(path)
+        self._data = load(path, keep_unreadable=True)
 
     def get(self) -> dict[str, Any]:
         with self._lock:

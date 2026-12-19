@@ -54,7 +54,8 @@ class AuthTest(unittest.TestCase):
         self.assertEqual(st["user_id"], "1234567")
         self.assertEqual(st["source"], "session")
         self.assertIsInstance(st["saved_at"], float)
-        self.assertEqual(set(st), {"logged_in", "user_id", "source", "saved_at"})
+        self.assertEqual(set(st), {"platform", "logged_in", "user_id", "source", "saved_at"})
+        self.assertEqual(st["platform"], "instagram")
 
     def test_status_missing_expired_or_no_session(self):
         self.assertEqual(auth.read_auth_status(self.path), auth.logged_out_status())
@@ -93,7 +94,7 @@ class AuthTest(unittest.TestCase):
             "": "empty",
             "hello world\n": "not a cookies file",
             ".example.com\tTRUE\t/\tTRUE\t0\tsid\tx\n": "no Instagram cookies",
-            ".instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tx\n": "sessionid",
+            ".instagram.com\tTRUE\t/\tTRUE\t0\tcsrftoken\tx\n": "no Instagram sign-in",
             f".instagram.com\tTRUE\t/\tTRUE\t{int(time.time()) - 5}\tsessionid\tx\n": "expired",
         }
         for text, needle in cases.items():

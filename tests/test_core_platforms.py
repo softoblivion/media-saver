@@ -47,7 +47,7 @@ class MessagesTest(unittest.TestCase):
                         self.assertNotIn(other, text)
         self.assertIn("TikTok", message_for("network", "tiktok"))
         self.assertIn("X", message_for("network", "twitter"))
-        self.assertIn("Browser cookies", message_for("login_required", "twitter"))
+        self.assertIn("Sign in to X", message_for("login_required", "twitter"))
 
     def test_classification(self):
         cases = [
@@ -55,7 +55,7 @@ class MessagesTest(unittest.TestCase):
             (TT_PRIVATE, "tiktok", "private", "private"),
             (TT_PHOTO, "tiktok", "not_found", "photo"),
             (TT_GONE, "tiktok", "not_found", "not found"),
-            (TT_LOGIN, "tiktok", "login_required", "Browser cookies"),
+            (TT_LOGIN, "tiktok", "login_required", "Sign in to TikTok"),
             (X_NSFW, "twitter", "login_required", "signed-in"),
             (X_PROTECTED, "twitter", "private", "protected"),
             (X_NO_VIDEO, "twitter", "not_found", "no video"),
@@ -132,11 +132,10 @@ class LadderTest(unittest.TestCase):
     def test_plan_and_login(self):
         for platform in ("tiktok", "twitter"):
             with self.subTest(platform=platform):
-                self.assertEqual(plan_ladder("auto", True, "", platform), [ANON])
-                self.assertEqual(plan_ladder("always", True, "edge", platform), [ANON, BROW])
+                self.assertEqual(plan_ladder("auto", False, "", platform), [ANON])
                 self.assertEqual(plan_ladder("never", False, "firefox", platform), [ANON, BROW])
                 for code in ("login_required", "private", "rate_limited"):
-                    self.assertFalse(can_login_for(code, False, platform))
+                    self.assertTrue(can_login_for(code, False, platform))  # the platform's own sign-in
 
 
 class PipelineTest(CoreTestBase, unittest.TestCase):

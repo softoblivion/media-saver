@@ -134,7 +134,17 @@ class AppPaths:
     # --- files ---------------------------------------------------------------------------------------
     @property
     def cookies_file(self) -> str:
+        """Instagram's saved sign-in (the location of versions before 3.5.0); see cookies_file_for."""
         return os.path.join(self.auth_dir, "cookies.txt")
+
+    def cookies_file_for(self, platform: str) -> str:
+        """The saved sign-in of a platform: Instagram `auth/cookies.txt`, the others `auth/<platform>/cookies.txt`
+        (each folder keeps its own `auth.json` beside the jar). The folder is created on access."""
+        if platform == "instagram":
+            return self.cookies_file
+        if platform not in ("youtube", "tiktok", "twitter"):
+            raise ValueError(f"Unknown platform: {platform!r}")
+        return os.path.join(_ensure(os.path.join(self.auth_dir, platform)), "cookies.txt")
 
     @property
     def settings_file(self) -> str:

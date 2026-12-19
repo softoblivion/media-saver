@@ -71,7 +71,7 @@ class ClassifyYouTubeTest(unittest.TestCase):
                 self.assertNotIn("Instagram", message_for(key, "youtube"))
         for key in YOUTUBE_MESSAGES:
             self.assertNotIn("Instagram", YOUTUBE_MESSAGES[key])
-        self.assertIn("Browser cookies", message_for("login_required", "youtube"))
+        self.assertIn("Sign in to YouTube", message_for("login_required", "youtube"))
         self.assertIn("Instagram", message_for("login_required", "instagram"))
 
     def test_instagram_unchanged_by_default(self):
@@ -84,12 +84,12 @@ class YouTubeLadderTest(unittest.TestCase):
     def test_plan(self):
         anon, brow = Rung("yt-dlp", "anonymous"), Rung("yt-dlp", "browser")
         for mode in ("auto", "always", "never"):
-            self.assertEqual(plan_ladder(mode, True, "", "youtube"), [anon])
-            self.assertEqual(plan_ladder(mode, True, "edge", "youtube"), [anon, brow])
+            self.assertEqual(plan_ladder(mode, False, "", "youtube"), [anon])
+            self.assertEqual(plan_ladder(mode, False, "firefox", "youtube"), [anon, brow])
 
-    def test_can_login_never_for_youtube(self):
+    def test_youtube_offers_its_own_sign_in(self):
         for code in ("login_required", "private", "rate_limited"):
-            self.assertFalse(can_login_for(code, False, "youtube"))
+            self.assertTrue(can_login_for(code, False, "youtube"))
         self.assertTrue(can_login_for("login_required", False, "instagram"))
 
 
@@ -104,13 +104,13 @@ class YouTubePipelineTest(CoreTestBase, unittest.TestCase):
                                       "secure": True, "http_only": True, "expires": time.time() + 9999}],
                                     self.paths.cookies_file)
 
-    def test_bot_check_without_browser_stops(self):
+    def test_bot_check_without_a_sign_in_stops(self):
         self.write_session()  # an Instagram session must not matter for YouTube
         runner = ScriptedRunner(YT_INFO, probes=[("fail", YT_BOT)])
         job = self.run_one(self.make(runner))
         self.assertEqual(job.error["code"], "login_required")
-        self.assertFalse(job.error["can_login"])
-        self.assertIn("Browser cookies", job.error["message"])
+        self.assertTrue(job.error["can_login"])
+        self.assertIn("Sign in to YouTube", job.error["message"])
         self.assertEqual(job.attempt, {"engine": "yt-dlp", "auth": "anonymous"})
         probes = runner.ytdlp_calls("-J")
         self.assertEqual(len(probes), 1)

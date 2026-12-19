@@ -3,7 +3,8 @@
 Pipeline per job (ARCHITECTURE.md 5.2): probe with `yt-dlp -J` (or reuse the preview's info json) -> info json in
 cache/jobs/<id>/ -> thumbnail -> download with `--load-info-json` -> mp4: merge + optional H.264 pass, mp3: extract
 audio -> ffprobe the final file. Auth ladder per platform: Instagram walks anonymous -> session cookies -> browser
-cookies -> gallery-dl with the session; YouTube, TikTok and X walk anonymous -> browser cookies.
+cookies -> gallery-dl with the session; YouTube, TikTok and X walk anonymous -> the platform's saved sign-in ->
+browser cookies.
 
 Preview (ARCHITECTURE.md 5.4): a pool of `Downloader.PREVIEW_WORKERS` daemon threads fetches the anonymous info
 json of queued jobs, topmost first, fills title / author / duration / thumbnail and sets `previewed`.
@@ -489,47 +490,52 @@ MESSAGES = {
     "unknown": "Unknown error. See the log for details.",
     "session_invalid": "Your Instagram session has expired. Sign in again.",
     "session_rejected": "Instagram rejected the saved sign-in. Sign in again.",
+    "browser_cookies": "Could not read the browser's cookies. Sign in to Instagram in the app instead.",
 }
 
 YOUTUBE_MESSAGES = {
-    "login_required": ("YouTube wants a signed-in browser for this video. "
-                       "Choose a browser in Settings > Browser cookies."),
+    "login_required": "YouTube wants a signed-in account for this video. Sign in to YouTube in the app.",
     "private": "This video is private or for channel members only.",
     "not_found": "Video not found: it was deleted, is unavailable or the link is wrong.",
     "no_video": "This video has nothing to download.",
     "live": "Live streams and premieres are not supported.",
-    "rate_limited": ("YouTube has temporarily limited requests. Wait a while or choose a browser in "
-                     "Settings > Browser cookies."),
+    "rate_limited": "YouTube has temporarily limited requests. Wait a while or sign in to YouTube in the app.",
     "network": "Can't reach YouTube. Check your internet connection.",
     "extractor": "YouTube changed its site and the engine can't read it yet. Try again later.",
+    "session_invalid": "Your YouTube session has expired. Sign in again.",
+    "session_rejected": "YouTube rejected the saved sign-in. Sign in again.",
+    "browser_cookies": "Could not read the browser's cookies. Sign in to YouTube in the app instead.",
 }
 
 
 TIKTOK_MESSAGES = {
-    "login_required": ("TikTok wants a signed-in browser for this video. "
-                       "Choose a browser in Settings > Browser cookies."),
+    "login_required": "TikTok shows this video only to signed-in users. Sign in to TikTok in the app.",
     "private": "This video is private or limited to the creator's friends.",
     "not_found": "Video not found: it was deleted, is unavailable or the link is wrong.",
     "no_video": "This TikTok is a photo post or has no video.",
     "blocked": "TikTok does not serve this video to your network (region or IP block). Try another connection.",
     "live": "TikTok LIVE streams are not supported.",
-    "rate_limited": ("TikTok has temporarily limited requests. Wait a while or choose a browser in "
-                     "Settings > Browser cookies."),
+    "rate_limited": "TikTok has temporarily limited requests. Wait a while or sign in to TikTok in the app.",
     "network": "Can't reach TikTok. Check your internet connection.",
     "extractor": "TikTok changed its site and the engine can't read it yet. Try again later.",
+    "session_invalid": "Your TikTok session has expired. Sign in again.",
+    "session_rejected": "TikTok rejected the saved sign-in. Sign in again.",
+    "browser_cookies": "Could not read the browser's cookies. Sign in to TikTok in the app instead.",
 }
 
 TWITTER_MESSAGES = {
     "login_required": ("X shows this post only to signed-in users (age-restricted or sensitive content). "
-                       "Choose a browser in Settings > Browser cookies."),
+                       "Sign in to X in the app."),
     "private": "This account is protected or suspended: the post is not public.",
     "not_found": "Post not found: it was deleted, is unavailable or the link is wrong.",
     "no_video": "This post has no video.",
     "live": "X live broadcasts and Spaces are not supported.",
-    "rate_limited": ("X has temporarily limited requests. Wait a while or choose a browser in "
-                     "Settings > Browser cookies."),
+    "rate_limited": "X has temporarily limited requests. Wait a while or sign in to X in the app.",
     "network": "Can't reach X. Check your internet connection.",
     "extractor": "X changed its site and the engine can't read it yet. Try again later.",
+    "session_invalid": "Your X session has expired. Sign in again.",
+    "session_rejected": "X rejected the saved sign-in. Sign in again.",
+    "browser_cookies": "Could not read the browser's cookies. Sign in to X in the app instead.",
 }
 
 PLATFORM_MESSAGES = {"youtube": YOUTUBE_MESSAGES, "tiktok": TIKTOK_MESSAGES, "twitter": TWITTER_MESSAGES}
@@ -619,16 +625,23 @@ ERROR_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [(c, m, re.compile(p, r
 
 _ERROR_LINE_RE = re.compile(r"^(ERROR:|.*\[error\])", re.I)
 
+# yt-dlp could not read the cookies of the browser `--cookies-from-browser` names (its cookies.py): a Chromium
+# browser that runs holds its database locked (yt-dlp issue 7271), its v20 cookies cannot be decrypted by another
+# program (issue 10927), or the browser has no profile. Checked right after disk / ffmpeg, before any site row.
+BROWSER_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [(c, m, re.compile(p, re.I)) for c, m, p in [
+    ("login_required", "browser_cookies", r"Could not copy \w+ cookie database|Failed to decrypt with DPAPI"
+                                          r"|could not find \w+ cookies database|unsupported browser specified"
+                                          r"|failed to (load|read|decrypt) cookies"),
+]]
+
 
 PLATFORM_PATTERNS = {"youtube": YOUTUBE_PATTERNS, "tiktok": TIKTOK_PATTERNS, "twitter": TWITTER_PATTERNS}
 
 
 def _patterns_for(platform: str | None) -> list[tuple[str, str, re.Pattern[str]]]:
-    """Disk and ffmpeg rows first, then the platform's own rows, then the shared table."""
-    own = PLATFORM_PATTERNS.get(platform or "")
-    if own:
-        return ERROR_PATTERNS[:2] + own + ERROR_PATTERNS[2:]
-    return ERROR_PATTERNS
+    """Disk and ffmpeg rows first, then the browser-cookie row, the platform's own rows and the shared table."""
+    own = PLATFORM_PATTERNS.get(platform or "") or []
+    return ERROR_PATTERNS[:2] + BROWSER_PATTERNS + own + ERROR_PATTERNS[2:]
 
 
 def classify_error(text: str, platform: str | None = "instagram") -> tuple[str, str]:
@@ -916,10 +929,12 @@ class Rung:
 
 
 def plan_ladder(auth_mode: str, has_session: bool, browser: str, platform: str = "instagram") -> list[Rung]:
-    """Rungs to try in order. YouTube, TikTok and X: anonymous, then browser cookies when a browser is chosen
-    (`auth_mode` and the Instagram session do not apply). Instagram: see docs/ENGINE.md section 5."""
+    """Rungs to try in order. `has_session`: the platform's own saved sign-in. YouTube, TikTok and X: anonymous,
+    then the saved sign-in, then browser cookies when a browser is chosen (`auth_mode` is Instagram's setting and
+    does not apply). Instagram: see docs/ENGINE.md section 5."""
     if platform != "instagram":
-        return [Rung("yt-dlp", "anonymous")] + ([Rung("yt-dlp", "browser")] if browser else [])
+        return ([Rung("yt-dlp", "anonymous")] + ([Rung("yt-dlp", "session")] if has_session else [])
+                + ([Rung("yt-dlp", "browser")] if browser else []))
     if auth_mode == "never":
         return [Rung("yt-dlp", "anonymous")]
     rungs: list[Rung] = []
@@ -975,9 +990,7 @@ def pick_final_error(failures: list[Failure]) -> Failure:
 
 
 def can_login_for(code: str, logged_in: bool, platform: str = "instagram") -> bool:
-    """True when the UI should offer the in-app sign-in (Instagram only)."""
-    if platform != "instagram":
-        return False
+    """True when the UI should offer the platform's in-app sign-in (`logged_in`: that platform's saved session)."""
     if code == "login_required":
         return True
     if code in ("private", "rate_limited"):
@@ -1224,7 +1237,7 @@ class Downloader:
                  usable: Callable[[], bool],
                  gate: BinaryGate | None = None,
                  self_heal: Callable[[], bool] | None = None,
-                 on_auth_invalid: Callable[[], None] | None = None,
+                 on_auth_invalid: Callable[[str], None] | None = None,
                  on_queue_drained: Callable[[int, int], None] | None = None,
                  runner: ProcessRunner | None = None,
                  fetch: Callable[..., bytes] = fetch_url,
@@ -1237,7 +1250,7 @@ class Downloader:
         SUBPROCESS_ENV["DENO_DIR"] = os.path.join(paths.cache_dir, "deno")
         self.gate = gate or BinaryGate()
         self.self_heal = self_heal or (lambda: False)
-        self.on_auth_invalid = on_auth_invalid or (lambda: None)
+        self.on_auth_invalid = on_auth_invalid or (lambda platform: None)
         self.on_queue_drained = on_queue_drained or (lambda done, failed: None)
         self.runner = runner or ProcessRunner()
         self.fetch = fetch
@@ -1713,8 +1726,8 @@ class Downloader:
         settings = self.get_settings()
         job_dir = self.paths.job_cache(job.id)
         logs: list[str] = []
-        # the in-app session is an Instagram one; it never applies to YouTube jobs
-        logged_in = job.platform == "instagram" and authmod.has_session(self.paths.cookies_file)
+        # each platform has its own saved sign-in; another platform's session never applies
+        logged_in = self._has_session(job.platform)
         ladder = plan_ladder(settings["auth_mode"], logged_in, settings.get("browser_cookies") or "", job.platform)
         failures: list[Failure] = []
         rate_retries = len(self.RATE_BACKOFF)
@@ -1777,7 +1790,7 @@ class Downloader:
 
     def _fail(self, job: Job, failure: Failure, log_text: str, logged_in: bool | None = None) -> None:
         if logged_in is None:
-            logged_in = job.platform == "instagram" and authmod.has_session(self.paths.cookies_file)
+            logged_in = self._has_session(job.platform)
         log_path = self.paths.job_log(job.id)
         try:
             with open(log_path, "w", encoding="utf-8") as fh:
@@ -1787,8 +1800,8 @@ class Downloader:
         except OSError:
             log_path = None
         message = failure.message
-        if failure.code == "login_required" and logged_in and job.platform == "instagram":
-            message = MESSAGES["session_rejected"]
+        if failure.code == "login_required" and logged_in:
+            message = message_for("session_rejected", job.platform)
         with self._lock:
             job.status = "error"
             job.stage_text = message
@@ -2036,21 +2049,25 @@ class Downloader:
             argv += ["--js-runtimes", f"deno:{deno}"]  # explicit path: the bundled runtime is not on PATH
         if rung.auth == "session":
             jar = os.path.join(job_dir, "cookies.txt")
-            if not os.path.exists(jar) and not authmod.copy_for_job(self.paths.cookies_file, jar):
-                raise JobFailed("login_required", MESSAGES["login_required"])
+            if not os.path.exists(jar) and not authmod.copy_for_job(self.paths.cookies_file_for(platform), jar):
+                raise JobFailed("login_required", message_for("login_required", platform))
             argv += ["--cookies", jar]
         elif rung.auth == "browser":
             argv += ["--cookies-from-browser", settings.get("browser_cookies") or "firefox"]
         return argv
 
-    def _after_session_run(self, job_dir: str, stderr: str) -> None:
+    def _has_session(self, platform: str) -> bool:
+        return authmod.has_session(self.paths.cookies_file_for(platform), platform)
+
+    def _after_session_run(self, platform: str, job_dir: str, stderr: str) -> None:
         jar = os.path.join(job_dir, "cookies.txt")
-        if session_rejected(stderr) or (os.path.exists(jar) and not authmod.jar_has_session(jar)):
-            if authmod.has_session(self.paths.cookies_file):
-                authmod.mark_invalid(self.paths.cookies_file)
-                self._safe_emit("toast", {"level": "warning", "text": MESSAGES["session_invalid"]})
+        if session_rejected(stderr) or (os.path.exists(jar) and not authmod.jar_has_session(jar, platform=platform)):
+            saved = self.paths.cookies_file_for(platform)
+            if authmod.has_session(saved, platform):
+                authmod.mark_invalid(saved)
+                self._safe_emit("toast", {"level": "warning", "text": message_for("session_invalid", platform)})
                 try:
-                    self.on_auth_invalid()
+                    self.on_auth_invalid(platform)
                 except Exception:  # noqa: BLE001
                     log.exception("on_auth_invalid failed")
 
@@ -2065,7 +2082,7 @@ class Downloader:
         if info is None:
             res = self._run_tool(job, base + ["-J", job.url], logs, label="probe", timeout=self.PROBE_TIMEOUT)
             if rung.auth == "session":
-                self._after_session_run(job_dir, res.stderr)
+                self._after_session_run(job.platform, job_dir, res.stderr)
             if res.returncode != 0 or not res.stdout.strip():
                 code, msg = classify_error(res.stderr, job.platform)
                 raise JobFailed(code, msg, res.stderr)
@@ -2146,7 +2163,7 @@ class Downloader:
         res = self._run_tool(job, argv, logs, label="download", stall="download",
                              on_stdout=on_line, on_stderr=on_line)
         if rung.auth == "session":
-            self._after_session_run(job_dir, res.stderr)
+            self._after_session_run(job.platform, job_dir, res.stderr)
         media = (state["file"] if state["file"] and os.path.exists(state["file"])
                  else self._find_media(job_dir, VIDEO_EXTS))
         if res.returncode != 0 or not media:
@@ -2208,7 +2225,7 @@ class Downloader:
         res = self._run_tool(job, argv, logs, label="download mp3", stall="download",
                              on_stdout=on_line, on_stderr=on_line)
         if rung.auth == "session":
-            self._after_session_run(job_dir, res.stderr)
+            self._after_session_run(job.platform, job_dir, res.stderr)
         media = (state["file"] if state["file"] and os.path.exists(state["file"])
                  else self._find_media(job_dir, (".mp3",)))
         if res.returncode != 0 or not media or not media.lower().endswith(".mp3"):

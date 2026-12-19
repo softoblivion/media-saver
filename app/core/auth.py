@@ -1,9 +1,11 @@
-"""Instagram session cookies: Netscape cookies.txt writer / reader and auth status (BRIDGE_API.md `Auth`).
+"""Saved sign-ins per platform: Netscape cookies.txt writer / reader and auth status (BRIDGE_API.md `Auth`).
 
-The login window of the shell (app/login.py) calls `write_netscape_cookies`; the engine reads the status with
-`read_auth_status`. A sidecar `auth.json` next to cookies.txt keeps where the cookies came from
-("session" = in-app login, "import" = user file), when they were saved, and whether a download found the
-session invalid.
+Each platform keeps its own jar (`AppPaths.cookies_file_for`): Instagram `auth/cookies.txt`, the others
+`auth/<platform>/cookies.txt`. The sign-in windows of the shell (app/login.py) call `write_netscape_cookies`; the
+engine reads the status with `read_auth_status`. A sidecar `auth.json` next to each cookies.txt keeps where the
+cookies came from ("session" = in-app sign-in, "import" = user file), when they were saved, and whether a download
+found the session invalid. `SITES` names, per platform, the cookie domains, the cookies that mark a signed-in
+session and the cookie that holds the account id.
 """
 from __future__ import annotations
 
@@ -12,6 +14,8 @@ import logging
 import os
 import shutil
 import time
+import urllib.parse
+from dataclasses import dataclass
 from typing import Any, Iterable
 
 from .paths import atomic_write_json, atomic_write_text
@@ -20,11 +24,40 @@ log = logging.getLogger("mediasaver.core.auth")
 
 HEADER = "# Netscape HTTP Cookie File"
 HTTPONLY_PREFIX = "#HttpOnly_"
-SESSION_COOKIE = "sessionid"
-USER_COOKIE = "ds_user_id"
-IG_DOMAIN = "instagram.com"
 META_NAME = "auth.json"
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class Site:
+    name: str                   # display name
+    domains: tuple[str, ...]    # registrable domains whose cookies belong to the site (subdomains included)
+    session: tuple[str, ...]    # cookies of which any one, set and not expired, marks a signed-in session
+    user: str | None = None     # the cookie that holds the account id, if the site has one
+
+
+# Session cookies: Instagram `sessionid`; YouTube the SAPISID pair yt-dlp signs its requests with (it counts an
+# account as signed in when one of them is set); TikTok `sessionid`; X `auth_token` (x.com, and twitter.com of
+# older exports). X's `twid` holds "u=<account id>".
+SITES = {
+    "instagram": Site("Instagram", ("instagram.com",), ("sessionid",), "ds_user_id"),
+    "youtube": Site("YouTube", ("youtube.com",), ("SAPISID", "__Secure-3PAPISID")),
+    "tiktok": Site("TikTok", ("tiktok.com",), ("sessionid", "sessionid_ss")),
+    "twitter": Site("X", ("x.com", "twitter.com"), ("auth_token",), "twid"),
+}
+
+
+def site(platform: str) -> Site:
+    try:
+        return SITES[platform]
+    except KeyError:
+        raise ValueError(f"Unknown platform: {platform!r}") from None
+
+
+def belongs(domain: str, platform: str) -> bool:
+    """True when a cookie of `domain` belongs to the platform's site."""
+    d = (domain or "").lstrip(".").lower()
+    return any(d == base or d.endswith("." + base) for base in site(platform).domains)
 
 
 def _meta_path(cookies_path: str) -> str:
@@ -118,44 +151,47 @@ def parse_netscape(text: str) -> list[dict[str, Any]]:
     return cookies
 
 
-def _is_ig(domain: str) -> bool:
-    d = domain.lstrip(".").lower()
-    return d == IG_DOMAIN or d.endswith("." + IG_DOMAIN)
-
-
-def _session_cookie(cookies: list[dict[str, Any]], now: float) -> dict[str, Any] | None:
+def _session_cookie(cookies: list[dict[str, Any]], now: float, platform: str) -> dict[str, Any] | None:
+    names = site(platform).session
     for c in cookies:
-        if c["name"] == SESSION_COOKIE and _is_ig(c["domain"]) and c["value"]:
+        if c["name"] in names and c["value"] and belongs(c["domain"], platform):
             exp = c.get("expires")
             if exp is None or exp > now:
                 return c
     return None
 
 
-def _user_id(cookies: list[dict[str, Any]]) -> str | None:
+def _user_id(cookies: list[dict[str, Any]], platform: str) -> str | None:
+    name = site(platform).user
+    if name is None:
+        return None
     for c in cookies:
-        if c["name"] == USER_COOKIE and _is_ig(c["domain"]) and c["value"]:
-            return c["value"]
+        if c["name"] == name and belongs(c["domain"], platform) and c["value"]:
+            value = urllib.parse.unquote(c["value"]).strip('"')
+            if platform == "twitter":  # twid = "u=<id>"
+                value = value[2:] if value.startswith("u=") else value
+            return value or None
     return None
 
 
-def logged_out_status() -> dict[str, Any]:
-    return {"logged_in": False, "user_id": None, "source": None, "saved_at": None}
+def logged_out_status(platform: str = "instagram") -> dict[str, Any]:
+    return {"platform": platform, "logged_in": False, "user_id": None, "source": None, "saved_at": None}
 
 
-def read_auth_status(path: str, now: float | None = None) -> dict[str, Any]:
-    """Auth payload for cookies.txt at `path`: logged_in when a non-expired instagram.com sessionid exists."""
+def read_auth_status(path: str, now: float | None = None, platform: str = "instagram") -> dict[str, Any]:
+    """Auth payload for the platform's cookies.txt at `path`: logged_in when one of the site's session cookies is
+    set, not expired, and no download marked the session invalid."""
     now = time.time() if now is None else now
+    site(platform)
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             cookies = parse_netscape(fh.read())
     except OSError:
-        return logged_out_status()
+        return logged_out_status(platform)
     meta = read_meta(path)
-    session = _session_cookie(cookies, now)
+    session = _session_cookie(cookies, now, platform)
     if session is None or meta.get("invalid"):
-        status = logged_out_status()
-        return status
+        return logged_out_status(platform)
     saved_at = meta.get("saved_at")
     if not isinstance(saved_at, (int, float)):
         try:
@@ -163,49 +199,51 @@ def read_auth_status(path: str, now: float | None = None) -> dict[str, Any]:
         except OSError:
             saved_at = None
     source = meta.get("source") if meta.get("source") in ("session", "import") else "session"
-    return {"logged_in": True, "user_id": _user_id(cookies), "source": source, "saved_at": saved_at}
+    return {"platform": platform, "logged_in": True, "user_id": _user_id(cookies, platform), "source": source,
+            "saved_at": saved_at}
 
 
-def has_session(path: str) -> bool:
-    return read_auth_status(path)["logged_in"]
+def has_session(path: str, platform: str = "instagram") -> bool:
+    return read_auth_status(path, platform=platform)["logged_in"]
 
 
-def jar_has_session(path: str, now: float | None = None) -> bool:
-    """True when a cookies.txt (e.g. a per-job copy written back by yt-dlp) still holds a live sessionid."""
+def jar_has_session(path: str, now: float | None = None, platform: str = "instagram") -> bool:
+    """True when a cookies.txt (e.g. a per-job copy written back by yt-dlp) still holds a live session cookie."""
     now = time.time() if now is None else now
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            return _session_cookie(parse_netscape(fh.read()), now) is not None
+            return _session_cookie(parse_netscape(fh.read()), now, platform) is not None
     except OSError:
         return False
 
 
 def mark_invalid(path: str) -> None:
-    """A download proved the saved session dead (Instagram dropped sessionid)."""
+    """A download proved the saved session dead (the site dropped or refused its session cookie)."""
     if os.path.exists(path):
         write_meta(path, invalid=True)
 
 
-def validate_cookies_text(text: str, now: float | None = None) -> list[dict[str, Any]]:
-    """Validate user-supplied cookies.txt content; returns the instagram.com cookies or raises ValueError (ru)."""
+def validate_cookies_text(text: str, now: float | None = None, platform: str = "instagram") -> list[dict[str, Any]]:
+    """Validate user-supplied cookies.txt content; returns the site's cookies or raises ValueError (English)."""
     now = time.time() if now is None else now
+    name = site(platform).name
     if not text.strip():
         raise ValueError("The cookies file is empty")
     cookies = parse_netscape(text)
     if not cookies:
         raise ValueError("This is not a cookies file in Netscape format (cookies.txt)")
-    ig = [c for c in cookies if _is_ig(c["domain"])]
-    if not ig:
-        raise ValueError("The file has no Instagram cookies")
-    if not any(c["name"] == SESSION_COOKIE for c in ig):
-        raise ValueError("The file has no sessionid cookie: sign in to Instagram in your browser and export the cookies again")
-    if _session_cookie(ig, now) is None:
-        raise ValueError("The Instagram session in the file has expired: sign in again and re-export the cookies")
-    return ig
+    own = [c for c in cookies if belongs(c["domain"], platform)]
+    if not own:
+        raise ValueError(f"The file has no {name} cookies")
+    if not any(c["name"] in site(platform).session for c in own):
+        raise ValueError(f"The file has no {name} sign-in: sign in to {name} in your browser and export the cookies again")
+    if _session_cookie(own, now, platform) is None:
+        raise ValueError(f"The {name} session in the file has expired: sign in again and re-export the cookies")
+    return own
 
 
-def import_cookies_file(src: str, dest: str) -> dict[str, Any]:
-    """Validate a user cookies.txt and store its instagram.com cookies at `dest`. Returns Auth."""
+def import_cookies_file(src: str, dest: str, platform: str = "instagram") -> dict[str, Any]:
+    """Validate a user cookies.txt and store the site's cookies at `dest`. Returns Auth."""
     try:
         size = os.path.getsize(src)
     except OSError:
@@ -217,9 +255,9 @@ def import_cookies_file(src: str, dest: str) -> dict[str, Any]:
             text = fh.read()
     except OSError as exc:
         raise ValueError(f"Could not read the file: {exc.strerror or exc}") from None
-    ig = validate_cookies_text(text)
-    write_netscape_cookies(ig, dest, source="import")
-    return read_auth_status(dest)
+    own = validate_cookies_text(text, platform=platform)
+    write_netscape_cookies(own, dest, source="import")
+    return read_auth_status(dest, platform=platform)
 
 
 def copy_for_job(src: str, dest: str) -> bool:

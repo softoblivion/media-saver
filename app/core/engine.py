@@ -54,6 +54,11 @@ def _platform(value: Any) -> str | None:
     return value
 
 
+def _account(value: Any) -> str:
+    """The platform of a sign-in call; None or "" is Instagram (the only one before 3.5.0)."""
+    return _platform(value) or "instagram"
+
+
 def _format(value: Any) -> str | None:
     if value is None or value == "":
         return None
@@ -141,8 +146,8 @@ class Engine:
                 return
             time.sleep(0.1)
 
-    def _on_auth_invalid(self) -> None:
-        self._emit("auth", self.auth_status())
+    def _on_auth_invalid(self, platform: str = "instagram") -> None:
+        self._emit("auth", self.auth_status(platform))
 
     def _on_queue_drained(self, done: int, failed: int) -> None:
         if done == 0 and failed == 0:
@@ -192,7 +197,7 @@ class Engine:
             "app_version": self.app_version,
             "engine": self.updater.status(),
             "update": self.selfupdate.status(),
-            "auth": self.auth_status(),
+            "accounts": self.accounts(),
             "settings": self.get_settings(),
             "jobs": self.downloader.jobs(),
         }
@@ -292,25 +297,33 @@ class Engine:
     def apply_update(self) -> bool:
         return self.selfupdate.apply()
 
-    # --- auth ----------------------------------------------------------------------------------------
-    def auth_status(self) -> dict:
-        return authmod.read_auth_status(self.paths.cookies_file)
+    # --- auth (one saved sign-in per platform; `platform` None = Instagram) ---------------------------
+    def auth_status(self, platform: str | None = None) -> dict:
+        platform = _account(platform)
+        return authmod.read_auth_status(self.paths.cookies_file_for(platform), platform=platform)
 
-    def reload_auth(self) -> dict:
-        status = self.auth_status()
-        self._emit("auth", status)  # the login window shows its own success toast
+    def accounts(self) -> dict:
+        """Auth of every platform, keyed by platform (State.accounts)."""
+        return {p: self.auth_status(p) for p in settingsmod.PLATFORMS}
+
+    def reload_auth(self, platform: str | None = None) -> dict:
+        status = self.auth_status(platform)
+        self._emit("auth", status)  # the sign-in window shows its own success toast
         return status
 
-    def logout(self) -> dict:
-        authmod.delete_cookies(self.paths.cookies_file)
-        status = self.auth_status()
+    def logout(self, platform: str | None = None) -> dict:
+        platform = _account(platform)
+        authmod.delete_cookies(self.paths.cookies_file_for(platform))
+        status = self.auth_status(platform)
         self._emit("auth", status)
         return status
 
-    def import_cookies_file(self, path: str) -> dict:
-        status = authmod.import_cookies_file(path, self.paths.cookies_file)  # ValueError with an English message
+    def import_cookies_file(self, path: str, platform: str | None = None) -> dict:
+        platform = _account(platform)
+        # ValueError with an English message
+        status = authmod.import_cookies_file(path, self.paths.cookies_file_for(platform), platform=platform)
         self._emit("auth", status)
-        self._emit("toast", {"level": "success", "text": "Instagram cookies imported"})
+        self._emit("toast", {"level": "success", "text": f"{authmod.site(platform).name} cookies imported"})
         return status
 
     # --- helpers for the cli / tests -----------------------------------------------------------------

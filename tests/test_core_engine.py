@@ -186,7 +186,7 @@ class EngineTest(unittest.TestCase):
 
     def test_state_shape(self):
         st = self.engine.get_state()
-        self.assertEqual(set(st), {"app_version", "engine", "update", "auth", "settings", "jobs"})
+        self.assertEqual(set(st), {"app_version", "engine", "update", "accounts", "settings", "jobs"})
         self.assertEqual(st["app_version"], "9.9.9")
         self.assertEqual(set(st["update"]), {"stage", "current", "latest", "notes", "size", "published_at",
                                              "progress", "message", "checked_at", "can_apply"})
@@ -194,7 +194,9 @@ class EngineTest(unittest.TestCase):
         self.assertFalse(st["update"]["can_apply"])
         self.assertEqual(set(st["engine"]), {"stage", "message", "progress", "components", "last_check"})
         self.assertEqual(set(st["engine"]["components"]), {"yt-dlp", "gallery-dl", "ffmpeg", "deno"})
-        self.assertFalse(st["auth"]["logged_in"])
+        self.assertEqual(set(st["accounts"]), {"instagram", "youtube", "tiktok", "twitter"})
+        for platform, account in st["accounts"].items():
+            self.assertEqual((account["platform"], account["logged_in"]), (platform, False))
 
     def test_set_settings_emits_and_validates(self):
         new = self.engine.set_settings({"concurrency": 3})

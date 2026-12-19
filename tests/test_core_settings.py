@@ -232,6 +232,22 @@ class SettingsTest(unittest.TestCase):
             fh.write("[1, 2]")
         self.assertEqual(S.load(self.path), S.defaults())
 
+    def test_an_unreadable_file_is_kept_beside_the_new_one(self):
+        # What the user had in the file is never lost to the next change (audit defect D1).
+        for text, kept in (("{not json", "settings.json.bad"), ("[1, 2]", "settings.json.bad-2")):
+            with self.subTest(text=text):
+                with open(self.path, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                store = S.SettingsStore(self.path)
+                store.update({"concurrency": 3})
+                with open(os.path.join(self.tmp, kept), encoding="utf-8") as fh:
+                    self.assertEqual(fh.read(), text)
+                self.assertEqual(S.load(self.path)["concurrency"], 3)
+
+    def test_a_missing_file_leaves_no_copy(self):
+        S.SettingsStore(self.path).update({"concurrency": 3})
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["settings.json"])
+
     def test_bad_key_falls_back_per_key(self):
         with open(self.path, "w", encoding="utf-8") as fh:
             json.dump({"concurrency": 99, "format": "wav", "legacy": True}, fh)
