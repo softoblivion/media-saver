@@ -34,7 +34,9 @@ offers **Sign in to Instagram**, **Sign in to YouTube**, **Sign in to TikTok** o
 sign-in page opens in a separate window (YouTube signs in on Google's page); once you are signed in the window
 closes, the session is saved for that platform only, and the platform's failed jobs retry automatically. The same
 sign-in, **Import cookies.txt** and **Sign out** are in Settings, in the block of the current platform. A download
-always tries without an account first and uses the saved sign-in only when the site asks for it.
+always tries without an account first and uses the saved sign-in only when the site asks for it. YouTube replaces
+the session of a signed-in account from time to time; the app then renews the saved sign-in by itself and goes on with
+the same video (the card says **Renewing the YouTube sign-in**).
 
 ## Window
 
@@ -184,9 +186,9 @@ keep the original VP9 / AV1 stream.
 card; the login happens on Instagram's own page and the failed jobs retry by themselves.
 
 **YouTube asks to confirm you are not a bot.** YouTube asks this of some connections and for age-restricted videos.
-Press **Sign in to YouTube** on the card and sign in on Google's page; the failed videos retry by themselves. If
-YouTube later says the saved sign-in was rejected, sign in again: YouTube replaces the session when the same account
-is used in a browser for a long time.
+Press **Sign in to YouTube** on the card and sign in on Google's page; the failed videos retry by themselves. One
+sign-in lasts: the app asks again only when Google has signed the account out of the app. A sign-in imported from a
+cookies.txt file cannot be renewed this way; export and import the file again when YouTube rejects it.
 
 **Google says "This browser or app may not be secure".** Google refuses some sign-ins in windows embedded in other
 apps. Sign in to YouTube in Firefox and either choose **Firefox** under *Browser cookies*, or export the

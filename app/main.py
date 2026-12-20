@@ -166,6 +166,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     bridge = Bridge(engine, pump)
     logins = {platform: LoginController(engine, bridge._toast, platform=platform) for platform in SIGN_IN}
     bridge._set_login_opener(lambda platform: logins[platform].open())
+    engine.set_session_renewer(lambda platform, cancel: logins[platform].renew(cancel))
 
     # The first place and size, so the form opens about where it ends up; the frame sets it exactly once shown.
     _, rect, monitor = winutil.start_layout(_setting(engine, "window"), winutil.list_monitors(),

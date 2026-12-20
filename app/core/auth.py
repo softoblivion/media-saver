@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import shutil
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -34,17 +35,25 @@ class Site:
     domains: tuple[str, ...]    # registrable domains whose cookies belong to the site (subdomains included)
     session: tuple[str, ...]    # cookies of which any one, set and not expired, marks a signed-in session
     user: str | None = None     # the cookie that holds the account id, if the site has one
+    # Cookies the site replaces while the session lives (empty: it does not). Their newest values stay in the
+    # browser profile of the app's sign-in window, so a refused copy of them can be renewed from there.
+    replaced: tuple[str, ...] = ()
+    needs: tuple[str, ...] = ()  # cookies yt-dlp wants besides a session cookie to count the account as signed in
 
 
 # Session cookies: Instagram `sessionid`; YouTube the SAPISID pair yt-dlp signs its requests with (it counts an
-# account as signed in when one of them is set); TikTok `sessionid`; X `auth_token` (x.com, and twitter.com of
-# older exports). X's `twid` holds "u=<account id>".
+# account as signed in when one of them is set beside LOGIN_INFO); TikTok `sessionid`; X `auth_token` (x.com, and
+# twitter.com of older exports). X's `twid` holds "u=<account id>".
 SITES = {
     "instagram": Site("Instagram", ("instagram.com",), ("sessionid",), "ds_user_id"),
-    "youtube": Site("YouTube", ("youtube.com",), ("SAPISID", "__Secure-3PAPISID")),
+    "youtube": Site("YouTube", ("youtube.com",), ("SAPISID", "__Secure-3PAPISID"),
+                    replaced=("LOGIN_INFO", "SID", "__Secure-1PSIDTS", "__Secure-3PSIDTS"), needs=("LOGIN_INFO",)),
     "tiktok": Site("TikTok", ("tiktok.com",), ("sessionid", "sessionid_ss")),
     "twitter": Site("X", ("x.com", "twitter.com"), ("auth_token",), "twid"),
 }
+
+# Held while a saved jar is written, replaced or deleted: a download that ends never undoes a sign-in or sign-out.
+_jar_lock = threading.Lock()
 
 
 def site(platform: str) -> Site:
@@ -114,8 +123,9 @@ def write_netscape_cookies(cookies: list[dict[str, Any]], path: str, source: str
 
     Also records the source and save time in the sidecar meta and clears a previous "invalid" mark.
     """
-    atomic_write_text(path, format_netscape(cookies))
-    write_meta(path, source=source, saved_at=time.time(), invalid=False)
+    with _jar_lock:
+        atomic_write_text(path, format_netscape(cookies))
+        write_meta(path, source=source, saved_at=time.time(), invalid=False)
 
 
 def parse_netscape(text: str) -> list[dict[str, Any]]:
@@ -217,6 +227,51 @@ def jar_has_session(path: str, now: float | None = None, platform: str = "instag
         return False
 
 
+def read_cookies(path: str) -> list[dict[str, Any]]:
+    """The cookies of a jar; empty when it is missing or unreadable."""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return parse_netscape(fh.read())
+    except OSError:
+        return []
+
+
+def usable_session(cookies: list[dict[str, Any]], platform: str) -> bool:
+    """True when yt-dlp would count these cookies as a signed-in account."""
+    names = {c["name"] for c in cookies if c["value"] and belongs(c["domain"], platform)}
+    return _session_cookie(cookies, time.time(), platform) is not None and names.issuperset(site(platform).needs)
+
+
+def session_replaced(old: list[dict[str, Any]], new: list[dict[str, Any]], platform: str) -> bool:
+    """True when the site has replaced a session cookie since `old` was saved."""
+    def values(cookies: list[dict[str, Any]]) -> dict[str, str]:
+        return {c["name"]: c["value"] for c in cookies if c["name"] in site(platform).replaced}
+
+    return values(old) != values(new)
+
+
+def jar_version(path: str) -> int | None:
+    """Changes with every write of the jar; None when there is none."""
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return None
+
+
+def keep_renewed(job_jar: str, path: str, version: int | None, platform: str) -> int | None:
+    """Save the cookies the site renewed during a download: yt-dlp wrote them into the job's copy `job_jar` of the
+    jar at `path`. Nothing is saved when the jar is no longer the `version` that was copied (a newer sign-in or a
+    sign-out wins). The sign-in stays the same one (source, save time). Returns the version the copy now matches."""
+    own = [c for c in read_cookies(job_jar) if belongs(c["domain"], platform)]
+    if not usable_session(own, platform):
+        return version
+    with _jar_lock:
+        if version is None or jar_version(path) != version:
+            return version
+        atomic_write_text(path, format_netscape(own))
+        return jar_version(path)
+
+
 def mark_invalid(path: str) -> None:
     """A download proved the saved session dead (the site dropped or refused its session cookie)."""
     if os.path.exists(path):
@@ -269,8 +324,9 @@ def copy_for_job(src: str, dest: str) -> bool:
 
 
 def delete_cookies(path: str) -> None:
-    for p in (path, _meta_path(path)):
-        try:
-            os.remove(p)
-        except FileNotFoundError:
-            pass
+    with _jar_lock:
+        for p in (path, _meta_path(path)):
+            try:
+                os.remove(p)
+            except FileNotFoundError:
+                pass

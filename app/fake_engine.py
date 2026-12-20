@@ -845,6 +845,9 @@ class FakeEngine:
         self._emit("auth", status)
         return status
 
+    def set_session_renewer(self, renew: Callable[[str, threading.Event], bool]) -> None:
+        """Simulated downloads never lose their sign-in."""
+
     def logout(self, platform: Optional[str] = None) -> dict:
         try:
             self.paths.cookies_file_for(platform or "instagram").unlink()

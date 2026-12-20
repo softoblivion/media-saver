@@ -4,7 +4,7 @@ Pipeline per job (ARCHITECTURE.md 5.2): probe with `yt-dlp -J` (or reuse the pre
 cache/jobs/<id>/ -> thumbnail -> download with `--load-info-json` -> mp4: merge + optional H.264 pass, mp3: extract
 audio -> ffprobe the final file. Auth ladder per platform: Instagram walks anonymous -> session cookies -> browser
 cookies -> gallery-dl with the session; YouTube, TikTok and X walk anonymous -> the platform's saved sign-in ->
-browser cookies.
+browser cookies. A saved sign-in the site has replaced is renewed once per job before the job gives it up.
 
 Preview (ARCHITECTURE.md 5.4): a pool of `Downloader.PREVIEW_WORKERS` daemon threads fetches the anonymous info
 json of queued jobs, topmost first, fills title / author / duration / thumbnail and sets `previewed`.
@@ -660,6 +660,12 @@ def session_rejected(stderr: str) -> bool:
     return "cookies are no longer valid" in stderr
 
 
+def session_refused(stderr: str) -> bool:
+    """The site did not take the account of a signed-in run: its cookies were replaced, or it asks for a sign-in as
+    if there were none (an age gate is no refusal: there the account is known)."""
+    return session_rejected(stderr) or re.search(r"confirm you.re not a bot", stderr) is not None
+
+
 # =====================================================================================================
 # File names
 # =====================================================================================================
@@ -1122,6 +1128,8 @@ class Job:
     preview_path: str | None = None   # cache/jobs/<id>/preview.json written by the preview worker
     preview_at: float | None = None   # time.time() of that fetch; the download reuses it for PREVIEW_MAX_AGE
     thumb_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)  # one thumbnail fetch at a time
+    jar_version: int | None = None    # auth.jar_version of the saved sign-in this run copied
+    renewed: bool = False             # this run has used its one renewal of the saved sign-in
 
     @property
     def platform_name(self) -> str:
@@ -1238,6 +1246,7 @@ class Downloader:
                  gate: BinaryGate | None = None,
                  self_heal: Callable[[], bool] | None = None,
                  on_auth_invalid: Callable[[str], None] | None = None,
+                 renew_session: Callable[[str, threading.Event], bool] | None = None,
                  on_queue_drained: Callable[[int, int], None] | None = None,
                  runner: ProcessRunner | None = None,
                  fetch: Callable[..., bytes] = fetch_url,
@@ -1251,6 +1260,10 @@ class Downloader:
         self.gate = gate or BinaryGate()
         self.self_heal = self_heal or (lambda: False)
         self.on_auth_invalid = on_auth_invalid or (lambda platform: None)
+        # renew_session(platform, cancel): save fresh cookies of a sign-in the site has replaced, without the user;
+        # False when the app's sign-in window is signed out. None: this launch mode has no such window.
+        self.renew_session = renew_session
+        self._renew_lock = threading.Lock()  # one renewal at a time; the jobs that wait use its result
         self.on_queue_drained = on_queue_drained or (lambda done, failed: None)
         self.runner = runner or ProcessRunner()
         self.fetch = fetch
@@ -1732,6 +1745,7 @@ class Downloader:
         failures: list[Failure] = []
         rate_retries = len(self.RATE_BACKOFF)
         healed = False
+        job.renewed = False
         idx = 0
         try:
             while idx < len(ladder):
@@ -1746,6 +1760,9 @@ class Downloader:
                 except JobFailed as fail:
                     if job.cancel_event.is_set():
                         raise JobCanceled() from None
+                    if (rung.auth == "session" and session_refused(fail.stderr) and self._can_renew(job)
+                            and self._renew_session(job, job_dir)):
+                        continue
                     failures.append(Failure(rung, fail.code, fail.message))
                     remaining = ladder[idx + 1:]
                     action = ladder_action(fail.code, rung, remaining, rate_retries_left=rate_retries,
@@ -2059,17 +2076,69 @@ class Downloader:
     def _has_session(self, platform: str) -> bool:
         return authmod.has_session(self.paths.cookies_file_for(platform), platform)
 
-    def _after_session_run(self, platform: str, job_dir: str, stderr: str) -> None:
+    def _after_session_run(self, job: Job, job_dir: str, res: ProcessResult) -> None:
+        """Keep the cookies the site renewed during a signed-in run, or drop a sign-in it has ended (one that can be
+        renewed is left to `_renew_session`)."""
         jar = os.path.join(job_dir, "cookies.txt")
-        if session_rejected(stderr) or (os.path.exists(jar) and not authmod.jar_has_session(jar, platform=platform)):
-            saved = self.paths.cookies_file_for(platform)
-            if authmod.has_session(saved, platform):
-                authmod.mark_invalid(saved)
-                self._safe_emit("toast", {"level": "warning", "text": message_for("session_invalid", platform)})
+        if session_rejected(res.stderr) or (os.path.exists(jar)
+                                            and not authmod.jar_has_session(jar, platform=job.platform)):
+            if not self._can_renew(job):
+                self._drop_session(job.platform)
+        elif res.returncode == 0:
+            try:
+                job.jar_version = authmod.keep_renewed(jar, self.paths.cookies_file_for(job.platform),
+                                                       job.jar_version, job.platform)
+            except OSError:  # the download itself is fine
+                log.exception("the renewed %s cookies could not be saved", job.platform_name)
+
+    def _drop_session(self, platform: str) -> None:
+        saved = self.paths.cookies_file_for(platform)
+        if authmod.has_session(saved, platform):
+            authmod.mark_invalid(saved)
+            self._safe_emit("toast", {"level": "warning", "text": message_for("session_invalid", platform)})
+            try:
+                self.on_auth_invalid(platform)
+            except Exception:  # noqa: BLE001
+                log.exception("on_auth_invalid failed")
+
+    def _can_renew(self, job: Job) -> bool:
+        """Once per run, for a site that replaces its cookies and a sign-in made in the app's own window (imported
+        cookies belong to another browser)."""
+        return (self.renew_session is not None and not job.renewed and bool(authmod.site(job.platform).replaced)
+                and authmod.read_meta(self.paths.cookies_file_for(job.platform)).get("source") != "import")
+
+    def _renew_session(self, job: Job, job_dir: str) -> bool:
+        """The site refused the saved sign-in: get its fresh cookies and drop the job's old copy of them. False when
+        the sign-in is gone; it is then marked invalid and the user is asked to sign in."""
+        job.renewed = True
+        self._set(job, status="probing", stage_text=f"Renewing the {job.platform_name} sign-in", speed_bps=None,
+                  eta_s=None)
+        saved = self.paths.cookies_file_for(job.platform)
+        while not self._renew_lock.acquire(timeout=0.2):
+            self._check_cancel(job)
+        try:
+            if not self._has_session(job.platform):  # another job found out meanwhile, or the user signed out
+                renewed = False
+            elif authmod.jar_version(saved) != job.jar_version:  # another job or the user renewed it meanwhile
+                renewed = True
+            else:
                 try:
-                    self.on_auth_invalid(platform)
+                    renewed = self.renew_session(job.platform, job.cancel_event)
                 except Exception:  # noqa: BLE001
-                    log.exception("on_auth_invalid failed")
+                    log.exception("renewing the %s sign-in failed", job.platform_name)
+                    renewed = False
+            self._check_cancel(job)
+            if not renewed:
+                self._drop_session(job.platform)
+        finally:
+            self._renew_lock.release()
+        log.info("job %s: %s sign-in %s", job.id, job.platform_name, "renewed" if renewed else "could not be renewed")
+        if renewed:
+            try:
+                os.remove(os.path.join(job_dir, "cookies.txt"))
+            except FileNotFoundError:
+                pass
+        return renewed
 
     def _attempt_ytdlp(self, job: Job, rung: Rung, settings: dict, job_dir: str, logs: list[str]) -> None:
         job.attempt = {"engine": "yt-dlp", "auth": rung.auth}
@@ -2077,12 +2146,14 @@ class Downloader:
                  "browser": "Trying with browser cookies"}[rung.auth]
         self._set(job, status="probing", stage_text=stage, progress=max(job.progress, 0.01),
                   speed_bps=None, eta_s=None)
+        if rung.auth == "session" and not os.path.exists(os.path.join(job_dir, "cookies.txt")):
+            job.jar_version = authmod.jar_version(self.paths.cookies_file_for(job.platform))
         base = self._ytdlp_base(rung, settings, job_dir, job.platform)
         info = self._take_preview(job, rung, logs)
         if info is None:
             res = self._run_tool(job, base + ["-J", job.url], logs, label="probe", timeout=self.PROBE_TIMEOUT)
             if rung.auth == "session":
-                self._after_session_run(job.platform, job_dir, res.stderr)
+                self._after_session_run(job, job_dir, res)
             if res.returncode != 0 or not res.stdout.strip():
                 code, msg = classify_error(res.stderr, job.platform)
                 raise JobFailed(code, msg, res.stderr)
@@ -2163,7 +2234,7 @@ class Downloader:
         res = self._run_tool(job, argv, logs, label="download", stall="download",
                              on_stdout=on_line, on_stderr=on_line)
         if rung.auth == "session":
-            self._after_session_run(job.platform, job_dir, res.stderr)
+            self._after_session_run(job, job_dir, res)
         media = (state["file"] if state["file"] and os.path.exists(state["file"])
                  else self._find_media(job_dir, VIDEO_EXTS))
         if res.returncode != 0 or not media:
@@ -2225,7 +2296,7 @@ class Downloader:
         res = self._run_tool(job, argv, logs, label="download mp3", stall="download",
                              on_stdout=on_line, on_stderr=on_line)
         if rung.auth == "session":
-            self._after_session_run(job.platform, job_dir, res.stderr)
+            self._after_session_run(job, job_dir, res)
         media = (state["file"] if state["file"] and os.path.exists(state["file"])
                  else self._find_media(job_dir, (".mp3",)))
         if res.returncode != 0 or not media or not media.lower().endswith(".mp3"):

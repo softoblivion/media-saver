@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -13,7 +14,7 @@ from core_fakes import X_INFO, YT_BOT, YT_INFO, CoreTestBase, ScriptedRunner  # 
 
 from app.core import auth  # noqa: E402
 from app.core import settings as S  # noqa: E402
-from app.core.downloader import (Failure, Rung, can_login_for, classify_error, message_for,  # noqa: E402
+from app.core.downloader import (Failure, ProcessResult, Rung, can_login_for, classify_error, message_for,  # noqa: E402
                                  pick_final_error, plan_ladder)
 from app.core.paths import AppPaths  # noqa: E402
 
@@ -237,6 +238,190 @@ class AccountPipelineTest(CoreTestBase, unittest.TestCase):
         job = self.run_one(self.make(runner), X_URL, X_ID, "twitter", "post")
         self.assertEqual(job.status, "done", job.error)
         self.assertEqual(job.attempt, {"engine": "yt-dlp", "auth": "session"})
+
+
+class YouTubeAccountRunner(ScriptedRunner):
+    """YouTube as seen through yt-dlp: no video without an account, and only the newest cookies of the session are
+    accepted. `renews`: an accepted probe hands out newer cookies, which yt-dlp writes into its --cookies file."""
+
+    def __init__(self, renews=False, refusal=YT_REJECTED):
+        super().__init__(YT_INFO)
+        self.renews, self.refusal, self.newest = renews, refusal, 1
+        self.on_download = None
+
+    def run(self, argv, **kw):
+        if "-J" in argv:
+            if "--cookies" not in argv:
+                return ProcessResult(1, "", YT_BOT)
+            jar = argv[argv.index("--cookies") + 1]
+            if token_of(jar) != str(self.newest):
+                return ProcessResult(1, "", self.refusal)
+            if self.renews:
+                self.newest += 1
+                foreign = [cookie("NID", "g", ".google.com")]
+                with open(jar, "w", encoding="utf-8") as fh:
+                    fh.write(auth.format_netscape(yt_session(self.newest) + foreign))
+        elif "--load-info-json" in argv and self.on_download:
+            self.on_download()
+        return super().run(argv, **kw)
+
+
+def yt_session(token) -> list[dict]:
+    return YT_SIGNED_IN + [cookie("__Secure-3PSIDTS", str(token), ".youtube.com")]
+
+
+def token_of(jar) -> str:
+    with open(jar, encoding="utf-8") as fh:
+        return next(c["value"] for c in auth.parse_netscape(fh.read()) if c["name"] == "__Secure-3PSIDTS")
+
+
+class SessionRenewalTest(CoreTestBase, unittest.TestCase):
+    """YouTube replaces the cookies of a live session: the app keeps up with it and asks to sign in only when its
+    own sign-in window is signed out."""
+
+    def setUp(self):
+        super().setUp()
+        self.jar = self.paths.cookies_file_for("youtube")
+        auth.write_netscape_cookies(yt_session(1), self.jar)
+        self.renewals = []
+
+    def start(self, runner, signed_in=True):
+        """A Downloader whose renewal stands for the hidden sign-in window."""
+        def renew(platform, cancel):
+            self.renewals.append(platform)
+            if signed_in:
+                auth.write_netscape_cookies(yt_session(runner.newest), self.jar)
+            return signed_in
+
+        dl = self.make(runner)
+        dl.renew_session = renew
+        return dl
+
+    def download(self, dl, code="aqz-KE-bpKQ"):
+        job = dl.get(dl.add(f"https://www.youtube.com/watch?v={code}", code, "youtube", "video", "mp4")["id"])
+        dl._run_job(job)
+        return job
+
+    def toasts(self):
+        return [p["text"] for t, p in self.events if t == "toast"]
+
+    def test_cookies_renewed_during_a_download_serve_the_next_one(self):
+        runner = YouTubeAccountRunner(renews=True)
+        before = auth.read_auth_status(self.jar, platform="youtube")
+        dl = self.start(runner)
+        for code in ("aqz-KE-bpKQ", "jNQXAC9IVRw", "dQw4w9WgXcQ"):
+            self.assertEqual(self.download(dl, code).status, "done", code)
+        self.assertEqual(token_of(self.jar), str(runner.newest))
+        self.assertEqual(self.renewals, [])
+        self.assertEqual(auth.read_auth_status(self.jar, platform="youtube"), before)  # still the same sign-in
+        with open(self.jar, encoding="utf-8") as fh:
+            self.assertEqual({c["domain"] for c in auth.parse_netscape(fh.read())}, {".youtube.com"})
+
+    def test_a_replaced_session_is_renewed_and_the_video_retried(self):
+        for refusal in (YT_REJECTED, YT_BOT):
+            with self.subTest(refusal=refusal[:40]):
+                self.renewals.clear()
+                auth.write_netscape_cookies(yt_session(1), self.jar)
+                runner = YouTubeAccountRunner(refusal=refusal)
+                runner.newest = 2
+                dl = self.start(runner)
+                job = self.download(dl)
+                self.assertEqual(job.status, "done", job.error)
+                self.assertEqual(self.download(dl, "jNQXAC9IVRw").status, "done")
+                self.assertEqual(self.renewals, ["youtube"])
+                self.assertEqual(self.toasts(), [])
+                self.assertTrue(auth.has_session(self.jar, "youtube"))
+                self.assertIn("Renewing the YouTube sign-in", [p["stage_text"] for p in self.job_events(job.id)])
+
+    def test_a_signed_out_window_asks_to_sign_in_and_is_not_tried_again(self):
+        runner = YouTubeAccountRunner()
+        runner.newest = 2
+        dl = self.start(runner, signed_in=False)
+        job = self.download(dl)
+        self.assertEqual(job.error["message"], message_for("session_rejected", "youtube"))
+        self.assertTrue(job.error["can_login"])
+        self.assertFalse(auth.has_session(self.jar, "youtube"))
+        self.assertEqual(self.toasts(), [message_for("session_invalid", "youtube")])
+        self.assertEqual(self.download(dl, "jNQXAC9IVRw").error["code"], "login_required")
+        self.assertEqual(self.renewals, ["youtube"])
+
+    def test_renewed_cookies_that_are_refused_too_end_in_the_sign_in(self):
+        runner = YouTubeAccountRunner()
+        runner.newest = 2
+        dl = self.make(runner)
+
+        def renew(platform, cancel):
+            self.renewals.append(platform)
+            auth.write_netscape_cookies(yt_session(1), self.jar)
+            return True
+
+        dl.renew_session = renew
+        job = self.download(dl)
+        self.assertEqual(job.error["code"], "login_required")
+        self.assertEqual(self.renewals, ["youtube"])
+        self.assertFalse(auth.has_session(self.jar, "youtube"))
+
+    def test_imported_cookies_are_not_replaced_by_the_window(self):
+        auth.write_netscape_cookies(yt_session(1), self.jar, source="import")
+        runner = YouTubeAccountRunner()
+        runner.newest = 2
+        job = self.download(self.start(runner))
+        self.assertEqual(job.error["code"], "login_required")
+        self.assertEqual(self.renewals, [])
+
+    def test_a_running_download_never_overwrites_a_newer_sign_in(self):
+        runner = YouTubeAccountRunner(renews=True)
+        runner.on_download = lambda: auth.write_netscape_cookies(yt_session("newer"), self.jar)
+        self.assertEqual(self.download(self.start(runner)).status, "done")
+        self.assertEqual(token_of(self.jar), "newer")
+
+    def test_a_sign_out_during_a_download_stays_signed_out(self):
+        runner = YouTubeAccountRunner(renews=True)
+        runner.on_download = lambda: auth.delete_cookies(self.jar)
+        self.assertEqual(self.download(self.start(runner)).status, "done")
+        self.assertFalse(os.path.exists(self.jar))
+
+    def test_parallel_downloads_share_one_renewal(self):
+        runner = YouTubeAccountRunner()
+        runner.newest = 2
+        dl = self.make(runner)
+        both_refused = threading.Barrier(2, timeout=10)
+        real_renew = dl._renew_session
+
+        def renew_together(job, job_dir):
+            both_refused.wait()
+            return real_renew(job, job_dir)
+
+        def renew(platform, cancel):
+            self.renewals.append(platform)
+            time.sleep(0.1)
+            auth.write_netscape_cookies(yt_session(2), self.jar)
+            return True
+
+        dl._renew_session, dl.renew_session = renew_together, renew
+        jobs = []
+        threads = [threading.Thread(target=lambda c=c: jobs.append(self.download(dl, c)))
+                   for c in ("aqz-KE-bpKQ", "jNQXAC9IVRw")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+        self.assertEqual([j.status for j in jobs], ["done", "done"])
+        self.assertEqual(self.renewals, ["youtube"])
+
+    def test_a_cancel_during_the_renewal_keeps_the_sign_in(self):
+        runner = YouTubeAccountRunner()
+        runner.newest = 2
+        dl = self.make(runner)
+
+        def renew(platform, cancel):
+            cancel.set()
+            return False
+
+        dl.renew_session = renew
+        self.assertEqual(self.download(dl).status, "canceled")
+        self.assertTrue(auth.has_session(self.jar, "youtube"))
+        self.assertEqual(self.toasts(), [])
 
 
 class BrowserSettingTest(unittest.TestCase):

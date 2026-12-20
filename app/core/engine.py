@@ -311,6 +311,11 @@ class Engine:
         self._emit("auth", status)  # the sign-in window shows its own success toast
         return status
 
+    def set_session_renewer(self, renew: Callable[[str, threading.Event], bool]) -> None:
+        """`renew(platform, cancel)` of the shell: saves fresh cookies of a replaced sign-in from the app's own
+        browser profile; without it a refused sign-in asks the user at once."""
+        self.downloader.renew_session = renew
+
     def logout(self, platform: str | None = None) -> dict:
         platform = _account(platform)
         authmod.delete_cookies(self.paths.cookies_file_for(platform))

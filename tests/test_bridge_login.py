@@ -1,10 +1,15 @@
 """Login window: cookie conversion and the polling / finish logic with a fake window."""
 
+import os
+import shutil
+import tempfile
 import threading
+import time
 import unittest
 from http.cookies import SimpleCookie
 from unittest import mock
 
+from app.core import auth
 from app.login import SIGN_IN, LoginController, cookies_to_dicts, has_session
 
 
@@ -185,6 +190,103 @@ class ControllerTests(unittest.TestCase):
         controller.open()
         controller.open()
         self.assertEqual(created, [1])
+
+
+def yt_cookies(token, signed_in=True):
+    names = {"VISITOR_INFO1_LIVE": "v", "SAPISID": "a/b", "LOGIN_INFO": "l", "__Secure-3PSIDTS": token}
+    if not signed_in:
+        names = {"VISITOR_INFO1_LIVE": "v"}
+    return [morsel_cookie(n, v, domain=".youtube.com") for n, v in names.items()]
+
+
+class RenewTests(unittest.TestCase):
+    """Fresh cookies from the signed-in browser profile, read through a window the user never sees."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="ms_renew_")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.jar = os.path.join(self.tmp, "cookies.txt")
+        auth.write_netscape_cookies(cookies_to_dicts(yt_cookies("old"), "youtube"), self.jar)
+        self.engine = FakeEngine()
+        self.engine.paths.cookies_file_for.side_effect = lambda p: self.jar
+        self.toasts = []
+        self.created = []
+
+    def controller(self, batches, same_after=0.1, timeout=0.5):
+        self.window = FakeLoginWindow(batches)
+        self.window.load_url = mock.Mock()
+        return LoginController(
+            self.engine, lambda level, text: self.toasts.append((level, text)), platform="youtube",
+            create_window=lambda *a, **k: self.created.append((a, k)) or self.window,
+            poll_interval=0.01, renew_timeout=timeout, renew_same_after=same_after)
+
+    def saved(self):
+        with open(self.jar, encoding="utf-8") as fh:
+            return {c["name"]: c["value"] for c in auth.parse_netscape(fh.read())}
+
+    def test_fresh_cookies_are_saved_without_a_visible_window(self):
+        controller = self.controller([yt_cookies("old"), yt_cookies("new"), yt_cookies("newest")], same_after=5,
+                                     timeout=10)
+        self.assertTrue(controller.renew(threading.Event()))
+        (_, options), = self.created
+        self.assertTrue(options["hidden"])
+        self.assertFalse(options["focus"])
+        # read from a page without scripts, so that the page cannot replace them once more
+        self.window.load_url.assert_called_once_with("https://www.youtube.com/robots.txt")
+        self.assertEqual(self.saved()["__Secure-3PSIDTS"], "newest")
+        self.assertTrue(self.window.destroyed.wait(3))
+        self.assertEqual(self.engine.reloaded_for, ["youtube"])
+        self.assertEqual(self.toasts, [])
+
+    def test_unchanged_cookies_of_a_signed_in_window_are_taken_after_a_wait(self):
+        started = time.monotonic()
+        self.assertTrue(self.controller([yt_cookies("old")], same_after=0.2, timeout=10).renew(threading.Event()))
+        self.assertGreaterEqual(time.monotonic() - started, 0.2)
+
+    def test_a_signed_out_window_renews_nothing(self):
+        self.assertFalse(self.controller([yt_cookies("", signed_in=False)]).renew(threading.Event()))
+        self.assertTrue(self.window.destroyed.wait(3))
+        self.assertEqual(self.saved()["__Secure-3PSIDTS"], "old")
+        self.assertEqual(self.engine.reloaded_for, [])
+
+    def test_a_session_without_its_login_cookie_is_not_taken(self):
+        half = [c for c in yt_cookies("new") if "LOGIN_INFO" not in c]
+        self.assertFalse(self.controller([half]).renew(threading.Event()))
+        self.assertEqual(self.saved()["__Secure-3PSIDTS"], "old")
+
+    def test_a_cancel_ends_the_wait_at_once(self):
+        cancel = threading.Event()
+        controller = self.controller([yt_cookies("", signed_in=False)], timeout=30)
+        threading.Timer(0.1, cancel.set).start()
+        started = time.monotonic()
+        self.assertFalse(controller.renew(cancel))
+        self.assertLess(time.monotonic() - started, 3)
+        self.assertTrue(self.window.destroyed.wait(3))
+
+    def test_a_window_that_stops_answering_does_not_hold_the_download(self):
+        controller = self.controller([yt_cookies("new")], timeout=0.2)
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.window.get_cookies = lambda: release.wait(20) and []
+        started = time.monotonic()
+        with mock.patch("app.login.RENEW_GRACE", 0.1):
+            self.assertFalse(controller.renew(threading.Event()))
+        self.assertLess(time.monotonic() - started, 5)
+        release.set()
+        self.assertTrue(self.window.destroyed.wait(3))
+        self.assertEqual(self.saved()["__Secure-3PSIDTS"], "old")
+
+    def test_a_sign_out_during_the_renewal_stays_signed_out(self):
+        controller = self.controller([yt_cookies("new")])
+        self.window.load_url.side_effect = lambda url: auth.delete_cookies(self.jar)
+        self.assertFalse(controller.renew(threading.Event()))
+        self.assertFalse(os.path.exists(self.jar))
+
+    def test_an_open_sign_in_window_is_left_to_the_user(self):
+        controller = self.controller([yt_cookies("", signed_in=False)])
+        controller.open()
+        self.assertFalse(controller.renew(threading.Event()))
+        self.assertEqual(len(self.created), 1)
 
 
 if __name__ == "__main__":
